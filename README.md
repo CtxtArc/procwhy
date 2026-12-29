@@ -9,7 +9,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Release-v1.0.0-blue" alt="Release">
   <img src="https://img.shields.io/badge/Status-Active-brightgreen" alt="Status">
-  <img src="https://img.shields.io/badge/Tests-103_passing-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-116_passing-brightgreen" alt="Tests">
   <img src="https://img.shields.io/badge/Latency-14ms_warm-brightgreen" alt="Latency">
   <img src="https://img.shields.io/badge/License-MIT-blue" alt="License">
   <img src="https://img.shields.io/badge/Platform-Linux_%7C_macOS-lightgrey" alt="Platform">
@@ -135,36 +135,48 @@ CRITICAL: [ZOMBIE PROCESS]  [CONFIRMED]
 
 ---
 
-### 5. "The server got OOM-killed overnight — find out who"
+### 5. "The service keeps getting OOM-killed, but the host has plenty of free RAM"
 
-You wake up to a dead service. The OOM killer struck. You need to know which process was responsible before it happens again.
+Your container restarts under load. `free -h` shows tens of gigabytes available. Nothing looks wrong on the host.
+
+**What's happening:** the service has its own cgroup memory limit. When the cgroup hits it, the kernel kills a process inside, no matter how much RAM the host has free.
 
 ```bash
 $ procwhy myservice
 
 HEALTH  WARN
 
-WARN: [HIGH MEMORY PRESSURE]  [LIKELY]
-  Observation:    Resident memory is 6140.3 MB (38.4% of 16.0 GB host RAM).
-  Evidence:       Resident memory (RSS): 6140.3 MB
-                  Host RAM share: 38.4%
-                  Total host RAM: 16.0 GB
-                  Note: cgroup limits, swap, and overcommit are not accounted for here.
-  Interpretation: RSS accounts for a substantial portion of visible host RAM.
-                  Whether this causes an OOM event depends on swap availability,
-                  cgroup memory limits, and kernel overcommit policy.
-  Recommendation: Verify memory growth trend, check cgroup memory limits
-                  (memory.max), and inspect swap usage before concluding the
-                  process is at OOM risk.
+WARN: [NEAR CGROUP LIMIT]  [LIKELY]
+  Observation:    Cgroup working set is 480.0 MB of its 512.0 MB limit (93.8%).
+  Evidence:       Limit: 512.0 MB (set on /system.slice/myservice.service)
+                  Working set: 480.0 MB
+                  Total usage including page cache: 495.0 MB
+                  This process (RSS): 471.2 MB
+                  Process swap: 0 B
+                  OOM score: 668 (adj 0)
+  Interpretation: If the cgroup reaches its limit and the kernel cannot reclaim
+                  enough memory, it will OOM-kill a process in the cgroup, even
+                  if the host has free RAM. Usage is shared by every process in
+                  the cgroup, so this process may not be the main consumer.
+  Recommendation: Compare this process's RSS with the cgroup total to find the
+                  main consumer, then reduce its memory use or raise the limit.
 
-SUMMARY
-  Process is consuming a large portion of host RAM (verify cgroup limits and swap).
+WARN: [CGROUP OOM KILLS]  [CONFIRMED]
+  Observation:    The OOM killer has killed 3 process(es) in this process's cgroup.
+  Evidence:       Cgroup: /system.slice/myservice.service
+                  oom_kill counter: 3
+  Interpretation: The counter is cumulative since the cgroup was created. It does
+                  not show when the kills happened, which processes were killed, or
+                  whether the cgroup limit or host-wide memory exhaustion caused them.
+  Recommendation: Check the kernel log for the victims and times
+                  (e.g. `journalctl -k -g 'killed process'`).
 ```
 
-**Diagnosis: 4 seconds.** 6 GB RSS and growing — check `memory.max` in the cgroup and compare against swap. You now have the right questions to ask.
+**Diagnosis: 4 seconds.** The limit is the problem, not the host. This process holds nearly all of the cgroup's memory, so fix its usage or raise the limit.
+
+`procwhy` inspects running processes. If the service restarted in a new cgroup, the kill counter starts again from zero, so use the kernel log for past kills.
 
 ---
-
 
 ## The Diagnostic Engine
 
@@ -182,7 +194,7 @@ Every finding carries an explicit confidence level. These are ordinal, not proba
 | Level | Semantics |
 |-------|-----------|
 | **`[CONFIRMED]`** | Directly verifiable OS state. The kernel reports this unambiguously (e.g. zombie status, D-state, unlinked file descriptor still holding disk). |
-| **`[LIKELY]`** | Strong inference supported by telemetry, but with acknowledged caveats (e.g. high RSS relative to host RAM — actual OOM risk also depends on swap and cgroup limits not measured here). |
+| **`[LIKELY]`** | Strong inference supported by telemetry, but with acknowledged caveats (e.g. high RSS relative to host RAM — actual OOM risk also depends on free swap and overcommit policy). |
 | **`[POSSIBLE]`** | Operationally interesting observation that requires operator judgment. Many `[POSSIBLE]` findings describe normal, intentional behaviour (e.g. a service bound to `0.0.0.0` is often correct). The tool surfaces the observation; you decide whether it is a problem. |
 
 ```text
@@ -212,7 +224,9 @@ DIAGNOSTICS
 | **Zombie Process** | `[CONFIRMED]` | Terminated child not yet reaped by its parent via `waitpid()` |
 | **Privileged Port** | `[CONFIRMED]` | Process bound to a reserved port below 1024 at listen time |
 | **CPU Pegging** | `[LIKELY]` | >90% CPU utilization over a 200ms sampling window; root cause requires a stack profile |
-| **High Memory Pressure** | `[LIKELY]` | RSS exceeds 50% of visible host RAM — note: actual OOM risk also depends on swap, cgroup limits, overcommit policy, and page-cache reclaim, none of which are measured here |
+| **High Memory Pressure** | `[LIKELY]` | RSS exceeds 50% of visible host RAM — note: reports the cgroup limit, process swap, and OOM score as evidence on Linux; actual OOM risk also depends on free swap, overcommit policy, and page-cache reclaim |
+| **Near Cgroup Limit** | `[LIKELY]` | Working set (usage minus inactive file cache) at 90% or more of the tightest memory limit on the process's cgroup or its ancestors (Linux, cgroup v1 and v2) |
+| **Cgroup OOM Kills** | `[CONFIRMED]` | The kernel's OOM kill counter for the process's cgroup is above zero (Linux) |
 | **High RAM** | `[LIKELY]` | RSS between 20–50% of visible host RAM |
 | **Disk Thrashing** | `[LIKELY]` | >20 MB/s I/O throughput delta over a 200ms window (charge bytes, not physical bandwidth) |
 | **Public Listener** | `[POSSIBLE]` | Socket bound to `0.0.0.0` or `[::]` — often intentional; operator judgment required |

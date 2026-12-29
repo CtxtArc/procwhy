@@ -32,3 +32,7 @@ This milestone introduced the killer feature: the heuristics engine.
 * Packaged for distribution via `cargo install` and GitHub Releases.
 * Structured `--json` output for automation pipelines.
 * Automatic credential masking for environment variables.
+
+## Unreleased
+
+* Detects processes close to their cgroup memory limit, and cgroups with recorded OOM kills (Linux).
