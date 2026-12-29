@@ -33,6 +33,6 @@ This milestone introduced the killer feature: the heuristics engine.
 * Structured `--json` output for automation pipelines.
 * Automatic credential masking for environment variables.
 
-## Unreleased
+## v1.1.0
 
 * Detects processes close to their cgroup memory limit, and cgroups with recorded OOM kills (Linux).
