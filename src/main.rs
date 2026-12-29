@@ -1,4 +1,5 @@
 mod cpu;
+mod died;
 mod finder;
 mod heuristics;
 mod io;
@@ -65,6 +66,10 @@ struct Cli {
     /// Sample for this long first (e.g. 30s, 5m) and report what keeps growing
     #[arg(short, long, value_name = "DURATION", value_parser = watch::parse_duration)]
     watch: Option<Duration>,
+
+    /// Explain why a systemd service last stopped (e.g. nginx)
+    #[arg(short, long, value_name = "SERVICE", conflicts_with_all = ["target", "port", "watch", "benchmark"])]
+    died: Option<String>,
 
     /// Do not pipe output into a pager (e.g. less)
     #[arg(long)]
@@ -289,6 +294,100 @@ fn run_benchmark() -> Result<()> {
     Ok(())
 }
 
+fn write_finding(out: &mut String, finding: &heuristics::Finding) -> std::fmt::Result {
+    let conf_badge = match finding.confidence {
+        Confidence::Confirmed => "[CONFIRMED]".green().bold(),
+        Confidence::Likely => "[LIKELY]".yellow().bold(),
+        Confidence::Possible => "[POSSIBLE]".cyan().bold(),
+    };
+
+    let (sev_str, cat_str) = match finding.severity {
+        Severity::Critical => ("CRITICAL:".red().bold(), finding.category.red().bold()),
+        Severity::Warning => ("WARN:".yellow().bold(), finding.category.yellow().bold()),
+        Severity::Info => ("INFO:".cyan().bold(), finding.category.cyan().bold()),
+    };
+
+    writeln!(out, "  {} [{}]  {}", sev_str, cat_str, conf_badge)?;
+    writeln!(
+        out,
+        "    {:<16} {}",
+        "Observation:".dimmed(),
+        finding.observation
+    )?;
+
+    if !finding.evidence.is_empty() {
+        let ev_line = finding.evidence.join(" | ");
+        writeln!(out, "    {:<16} {}", "Evidence:".dimmed(), ev_line)?;
+    }
+
+    writeln!(
+        out,
+        "    {:<16} {}",
+        "Interpretation:".dimmed(),
+        finding.interpretation
+    )?;
+    writeln!(
+        out,
+        "    {:<16} {}",
+        "Recommendation:".dimmed(),
+        finding.recommendation
+    )?;
+    Ok(())
+}
+
+fn report_death(service: &str, cli: &Cli) -> Result<()> {
+    let report = died::investigate(service)?;
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    let mut out = String::new();
+    writeln!(out, "\n{} {}", "procwhy".bold().dimmed(), VERSION.dimmed())?;
+    let suffix = if report.user_manager {
+        " (user service)"
+    } else {
+        ""
+    };
+    writeln!(out, "\n{}{}", report.unit.bold().green(), suffix.dimmed())?;
+    writeln!(
+        out,
+        "{}",
+        "────────────────────────────────────────────────────────────".dimmed()
+    )?;
+    writeln!(out, "\n  Now        {}", report.state)?;
+    if let Some(stop) = &report.last_stop {
+        let (_, ago) = format_uptime(stop.when);
+        writeln!(out, "  Stopped    {} ago", ago)?;
+    }
+    if report.automatic_restarts > 0 {
+        writeln!(out, "  Restarts   {} by systemd", report.automatic_restarts)?;
+    }
+
+    writeln!(out, "\n{}", "WHY IT STOPPED".bold().blue())?;
+    match (&report.finding, &report.last_stop) {
+        (Some(finding), _) => write_finding(&mut out, finding)?,
+        (None, Some(_)) => writeln!(
+            out,
+            "  {}",
+            "It stopped normally, without an error.".green()
+        )?,
+        (None, None) => writeln!(
+            out,
+            "  No stop on record. If you expected one, try sudo (the journal may be restricted), or it may have been rotated out."
+        )?,
+    }
+
+    if !report.last_log_lines.is_empty() {
+        writeln!(out, "\n{}", "LAST LOG LINES".bold().blue())?;
+        for line in &report.last_log_lines {
+            writeln!(out, "  {}", line)?;
+        }
+    }
+    writeln!(out)?;
+    print_output(&out, cli.no_pager)
+}
+
 /// Samples the process until `duration` has passed. Fails if it exits first.
 fn watch_process(sys: &mut System, pid: Pid, duration: Duration) -> Result<WatchReport> {
     if std::io::stderr().is_terminal() {
@@ -338,6 +437,10 @@ fn main() -> Result<()> {
 
     if cli.benchmark {
         return run_benchmark();
+    }
+
+    if let Some(service) = &cli.died {
+        return report_death(service, &cli);
     }
 
     let query = parse_target_query(cli.target.as_deref(), cli.port)?;
@@ -707,43 +810,7 @@ fn main() -> Result<()> {
         writeln!(out, "  {}", "No anomalies detected.".green())?;
     } else {
         for finding in &findings {
-            let conf_badge = match finding.confidence {
-                Confidence::Confirmed => "[CONFIRMED]".green().bold(),
-                Confidence::Likely => "[LIKELY]".yellow().bold(),
-                Confidence::Possible => "[POSSIBLE]".cyan().bold(),
-            };
-
-            let (sev_str, cat_str) = match finding.severity {
-                Severity::Critical => ("CRITICAL:".red().bold(), finding.category.red().bold()),
-                Severity::Warning => ("WARN:".yellow().bold(), finding.category.yellow().bold()),
-                Severity::Info => ("INFO:".cyan().bold(), finding.category.cyan().bold()),
-            };
-
-            writeln!(out, "  {} [{}]  {}", sev_str, cat_str, conf_badge)?;
-            writeln!(
-                out,
-                "    {:<16} {}",
-                "Observation:".dimmed(),
-                finding.observation
-            )?;
-
-            if !finding.evidence.is_empty() {
-                let ev_line = finding.evidence.join(" | ");
-                writeln!(out, "    {:<16} {}", "Evidence:".dimmed(), ev_line)?;
-            }
-
-            writeln!(
-                out,
-                "    {:<16} {}",
-                "Interpretation:".dimmed(),
-                finding.interpretation
-            )?;
-            writeln!(
-                out,
-                "    {:<16} {}",
-                "Recommendation:".dimmed(),
-                finding.recommendation
-            )?;
+            write_finding(&mut out, finding)?;
             writeln!(out)?;
         }
     }

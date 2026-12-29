@@ -48,3 +48,7 @@ This milestone introduced the killer feature: the heuristics engine.
 
 * Shows the systemd service or container a process runs in, with the command for its logs (Linux).
 * Shortens long command lines unless `--all` is given, and strips control characters from them.
+* `--watch` samples a process over time and reports steady growth in memory, descriptors and threads.
+* `--died` explains why a systemd service last stopped.
+* Detects CPU throttling and resource stalls (Linux, cgroup v2).
+* Detects sockets left in CLOSE_WAIT and listen queues that are filling up.

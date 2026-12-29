@@ -167,6 +167,27 @@ mod tests {
     }
 
     #[test]
+    fn test_read_pressure_needs_all_files() {
+        let dir = std::env::temp_dir().join(format!("procwhy-psi-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cpu.pressure"), "some avg10=1.50 total=1\n").unwrap();
+        fs::write(dir.join("memory.pressure"), "some avg10=0.00 total=1\n").unwrap();
+        let incomplete = read_pressure(&dir);
+        fs::write(dir.join("io.pressure"), "some avg10=20.00 total=1\n").unwrap();
+        let complete = read_pressure(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(incomplete, None);
+        assert_eq!(
+            complete,
+            Some(Pressure {
+                cpu: 1.5,
+                memory: 0.0,
+                io: 20.0
+            })
+        );
+    }
+
+    #[test]
     fn test_read_quotas_includes_ancestors_with_limits() {
         let root = std::env::temp_dir().join(format!("procwhy-cpu-{}", std::process::id()));
         let app = root.join("pod/app");

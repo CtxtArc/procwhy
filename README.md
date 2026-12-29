@@ -9,7 +9,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Release-v1.1.1-blue" alt="Release">
   <img src="https://img.shields.io/badge/Status-Active-brightgreen" alt="Status">
-  <img src="https://img.shields.io/badge/Tests-134_passing-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-156_passing-brightgreen" alt="Tests">
   <img src="https://img.shields.io/badge/Latency-14ms_warm-brightgreen" alt="Latency">
   <img src="https://img.shields.io/badge/License-MIT-blue" alt="License">
   <img src="https://img.shields.io/badge/Platform-Linux_%7C_macOS-lightgrey" alt="Platform">
@@ -228,6 +228,43 @@ RUNS IN
 
 It recognises system and user services, Docker, Podman, and Kubernetes containers (containerd and CRI-O). Recommendations name the exact command where one applies, such as `systemctl restart nginx.service`. Run `procwhy` on the host: from inside a container, the container's own ID isn't visible.
 
+## Finding Leaks Over Time
+
+A single snapshot can't show a leak. `--watch` samples the process for a while and reports what keeps growing:
+
+```text
+$ procwhy --watch 5m myservice
+
+GROWTH (300s)
+  Memory     412.0 MB → 437.5 MB  growing, about 305.0 MB per hour
+  Open FDs   48 → 48  no steady growth
+  Threads    12 → 12  no steady growth
+```
+
+If the growth is heading for a known limit, the finding also says roughly how long that will take. One-off jumps and values that go up and down are not reported. Growth findings are always `[POSSIBLE]`, because a cache filling up looks like a leak over a short time.
+
+## Why Did My Service Die?
+
+`procwhy` normally needs a running process. `--died` explains why a systemd service last stopped, even if it has restarted since:
+
+```text
+$ procwhy --died myservice
+
+  Now        active
+  Stopped    3h 12m ago
+  Restarts   1 by systemd
+
+WHY IT STOPPED
+  CRITICAL: [OOM KILLED]  [CONFIRMED]
+    Observation:     The kernel's OOM killer killed a process in this service.
+    Evidence:        systemd result: oom-kill | Main process: killed by SIGKILL | Memory limit (MemoryMax): 512.0 MB
+
+LAST LOG LINES
+  loading dataset
+```
+
+It tells apart OOM kills, crashes, signals sent by something else, error exits, timeouts, watchdog timeouts, and programs that never started. System services may need `sudo` to read the journal. The log lines are shown as the service wrote them, so check them for secrets before sharing.
+
 ## Supported Diagnostic Rules
 
 | Rule | Confidence | What it measures |
@@ -245,6 +282,11 @@ It recognises system and user services, Docker, Podman, and Kubernetes container
 | **Public Listener** | `[POSSIBLE]` | Socket bound to `0.0.0.0` or `[::]` — often intentional; operator judgment required |
 | **High TCP Connections** | `[POSSIBLE]` | >10 external TCP connections — normal for proxies and pooling services |
 | **Near FD Limit** | `[CONFIRMED]` | Open descriptors at 80% or more of the process's own soft limit (Linux) |
+| **Unclosed Sockets** | `[LIKELY]` | 10 or more TCP connections in `CLOSE_WAIT`: the other side has closed, this process has not |
+| **Listen Backlog** | `[CONFIRMED]` | Connections waiting to be accepted fill at least half of a listener's queue (Linux) |
+| **CPU Throttled** | `[CONFIRMED]` | The cgroup's CPU limit, or an ancestor's, was hit during sampling (Linux, cgroup v2) |
+| **CPU / Memory / Disk Stalls** | `[LIKELY]` | Tasks in the cgroup spent at least 20% of the last 10 seconds waiting for the resource (Linux, cgroup v2) |
+| **Growing Memory / FDs / Threads** | `[POSSIBLE]` | Steady growth during `--watch` |
 | **Limited Visibility** | `[CONFIRMED]` | The process's descriptors can't be read without elevated privileges, so files and sockets were not checked (Linux) |
 | **Credential Masking** | — | Masks API tokens, bearer keys, and passwords in environment variables and command lines. Best effort: a secret passed as a bare argument can't be recognised |
 
@@ -261,6 +303,12 @@ procwhy --port 3000
 # Inspect by process name
 procwhy node
 procwhy firefox
+
+# Watch for leaks for five minutes
+procwhy --watch 5m node
+
+# Explain why a systemd service last stopped
+procwhy --died nginx
 
 # Run latency benchmark
 procwhy --benchmark
