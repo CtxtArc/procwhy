@@ -1,26 +1,26 @@
 class Procwhy < Formula
   desc "Diagnostic snapshot tool for interrogating processes and explaining their footprint"
   homepage "https://github.com/CtxtArc/procwhy"
-  version "1.1.0"
+  version "1.1.1"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/CtxtArc/procwhy/releases/download/v#{version}/procwhy-aarch64-apple-darwin.tar.gz"
-      sha256 "70e0cabad296d48df8ef99a23ef3416fa6b64828ebecb359172964aa2f58fba3"
+      sha256 "e12cc8fd5c5f4519b478c02640c11578a2d55ad1291fe220d882974cf5014e93"
     else
       url "https://github.com/CtxtArc/procwhy/releases/download/v#{version}/procwhy-x86_64-apple-darwin.tar.gz"
-      sha256 "242bbc8ab39410ad5ac2c6846842751ecde68a572bacb02698efa9a95e39c58d"
+      sha256 "663bfe3209a805f5a44674a616cf6cd4286bcf3816891e7b5969d128a33a03c2"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/CtxtArc/procwhy/releases/download/v#{version}/procwhy-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "7d1a9c91d2b0786b659756aefb3f4356c2d7cc7ceec6ff215d7574a92b4bc561"
+      sha256 "697b158f16430183b478bc8d7426c685dd067679d5ff417bef00c2b224dc2556"
     else
       url "https://github.com/CtxtArc/procwhy/releases/download/v#{version}/procwhy-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "aa8fe49e7bb054357870eda15d2439ed1832fe19eeb3b657c4be64fca99b6200"
+      sha256 "637b321693e703d617d2df1fe01d31719a286ea8c5e56b849833a76945a1a4e7"
     end
   end
 
