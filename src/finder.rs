@@ -1,4 +1,4 @@
-use crate::heuristics::redact_cmd;
+use crate::heuristics::display_cmd_line;
 use anyhow::{Result, bail};
 use sysinfo::{Pid, Process, ProcessRefreshKind, System, ThreadKind, UpdateKind};
 
@@ -147,7 +147,7 @@ pub fn resolve_pid_by_name(name: &str, sys: &System) -> Result<u32> {
 
     let mut msg = format!("Multiple processes found matching '{}':\n", name);
     for (pid, proc) in sorted.iter().take(5) {
-        let cmd = redact_cmd(proc.cmd()).join(" ");
+        let cmd = display_cmd_line(proc.cmd(), Some(100));
         let display_cmd = if cmd.is_empty() { proc.name() } else { &cmd };
         let mem_mb = proc.memory() as f64 / 1024.0 / 1024.0;
         msg.push_str(&format!(

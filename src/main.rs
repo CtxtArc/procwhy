@@ -2,20 +2,22 @@ mod finder;
 mod heuristics;
 mod io;
 mod memory;
+mod origin;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use colored::*;
 use finder::{TargetQuery, is_thread, parse_target_query, resolve_pid};
 use heuristics::{
-    Confidence, Health, ProcessSnapshot, Severity, analyze_snapshot, generate_summary, redact_cmd,
-    redact_env_var,
+    Confidence, Health, ProcessSnapshot, Severity, analyze_snapshot, display_cmd_line,
+    generate_summary, redact_cmd, redact_env_var,
 };
 use io::{
     DiskIoRate, format_bytes, format_bytes_rate, get_disk_io, get_fd_count, get_fd_limit,
     get_process_io, get_wchan,
 };
 use memory::{MemoryContext, get_memory_context};
+use origin::{Origin, get_origin, short_id};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -23,6 +25,9 @@ use std::io::IsTerminal;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Pid, ProcessRefreshKind, System, UpdateKind, Users};
+
+/// Longest command line shown in the header without --all.
+const MAX_CMD_CHARS: usize = 200;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -68,6 +73,7 @@ pub struct JsonReport {
     pub health: Health,
     pub summary: String,
     pub identity: JsonIdentity,
+    pub origin: Option<Origin>,
     pub ancestry: Vec<JsonAncestryNode>,
     pub diagnostics: Vec<heuristics::Finding>,
     pub resources: JsonResources,
@@ -250,6 +256,7 @@ fn run_benchmark() -> Result<()> {
         let _io = get_process_io(self_pid);
         let _w = get_wchan(self_pid);
         let _m = get_memory_context(self_pid);
+        let _o = get_origin(self_pid);
         warm_samples.push(t.elapsed());
     }
 
@@ -315,7 +322,7 @@ fn main() -> Result<()> {
 
     let cmd_vec = process.cmd().to_vec();
     let cmd_redacted = redact_cmd(&cmd_vec);
-    let cmd = cmd_redacted.join(" ");
+    let cmd = display_cmd_line(&cmd_vec, (!cli.all).then_some(MAX_CMD_CHARS));
     let display_cmd = if cmd.is_empty() {
         process.name().to_string()
     } else {
@@ -325,6 +332,7 @@ fn main() -> Result<()> {
     let io = get_process_io(target_pid);
     let wchan = get_wchan(target_pid);
     let memory_context = get_memory_context(target_pid);
+    let origin = get_origin(target_pid);
 
     let children: Vec<_> = sys
         .processes()
@@ -350,6 +358,7 @@ fn main() -> Result<()> {
         disk_io_rate: disk_rate,
         wchan: wchan.as_deref(),
         memory_context: memory_context.as_ref(),
+        origin: origin.as_ref(),
     };
     let findings = analyze_snapshot(&snapshot);
     let health = Health::from_findings(&findings);
@@ -416,6 +425,7 @@ fn main() -> Result<()> {
                 uptime_seconds: uptime_secs,
                 uptime_human,
             },
+            origin,
             ancestry,
             diagnostics: findings,
             resources: JsonResources {
@@ -490,6 +500,21 @@ fn main() -> Result<()> {
     writeln!(out, "  User       {}", user_str)?;
     writeln!(out, "  CWD        {}", cwd_str)?;
     writeln!(out, "  Uptime     {}", uptime_human)?;
+
+    // --- RUNS IN ---
+    if let Some(origin) = &origin {
+        writeln!(out, "\n{}", "RUNS IN".bold().blue())?;
+        match origin {
+            Origin::Service { unit, user_manager } => {
+                let suffix = if *user_manager { " (user service)" } else { "" };
+                writeln!(out, "  Service    {}{}", unit, suffix.dimmed())?;
+            }
+            Origin::Container { runtime, id } => {
+                writeln!(out, "  Container  {} {}", runtime.label(), short_id(id))?;
+            }
+        }
+        writeln!(out, "  Logs       {}", origin.logs_command().dimmed())?;
+    }
 
     // --- ANCESTRY ---
     if !ancestry.is_empty() {
@@ -887,6 +912,7 @@ mod tests {
                 uptime_seconds: 7200,
                 uptime_human: "2h 0m".to_string(),
             },
+            origin: None,
             ancestry: vec![
                 JsonAncestryNode {
                     pid: 1,

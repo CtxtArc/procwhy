@@ -43,3 +43,8 @@ This milestone introduced the killer feature: the heuristics engine.
 * Reports limited visibility instead of a healthy status when permissions block inspection (Linux).
 * Warns when a process is close to its own file descriptor limit (Linux).
 * No longer counts threads as processes, shared memory as deleted files, or one deleted file several times.
+
+## Unreleased
+
+* Shows the systemd service or container a process runs in, with the command for its logs (Linux).
+* Shortens long command lines unless `--all` is given, and strips control characters from them.

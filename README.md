@@ -9,7 +9,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Release-v1.1.1-blue" alt="Release">
   <img src="https://img.shields.io/badge/Status-Active-brightgreen" alt="Status">
-  <img src="https://img.shields.io/badge/Tests-126_passing-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-134_passing-brightgreen" alt="Tests">
   <img src="https://img.shields.io/badge/Latency-14ms_warm-brightgreen" alt="Latency">
   <img src="https://img.shields.io/badge/License-MIT-blue" alt="License">
   <img src="https://img.shields.io/badge/Platform-Linux_%7C_macOS-lightgrey" alt="Platform">
@@ -50,7 +50,8 @@ WARN: [DELETED FILES]  [CONFIRMED]
   Interpretation: Filesystem space remains allocated and cannot be reclaimed
                   until those descriptors close.
   Recommendation: Restart or signal the process to release deleted file handles
-                  and free disk space.
+                  and free disk space. To restart it:
+                  `systemctl restart nginx.service`.
 ```
 
 **Diagnosis: 4 seconds.** `nginx -s reopen` or a graceful restart frees 11 GB instantly.
@@ -215,6 +216,18 @@ DIAGNOSTICS
                     before drawing conclusions.
 ```
 
+## What Manages the Process
+
+On Linux, `procwhy` shows which systemd service or container a process runs in, and the command that shows its logs:
+
+```text
+RUNS IN
+  Service    nginx.service
+  Logs       journalctl -u nginx.service
+```
+
+It recognises system and user services, Docker, Podman, and Kubernetes containers (containerd and CRI-O). Recommendations name the exact command where one applies, such as `systemctl restart nginx.service`. Run `procwhy` on the host: from inside a container, the container's own ID isn't visible.
+
 ## Supported Diagnostic Rules
 
 | Rule | Confidence | What it measures |
@@ -297,6 +310,11 @@ Use `--json` to integrate `procwhy` into monitoring agents, alerting pipelines, 
     "uptime_seconds": 13320,
     "uptime_human": "3h 42m"
   },
+  "origin": {
+    "kind": "service",
+    "unit": "api.service",
+    "user_manager": false
+  },
   "diagnostics": [
     {
       "category": "DELETED FILES",
@@ -309,7 +327,7 @@ Use `--json` to integrate `procwhy` into monitoring agents, alerting pipelines, 
         "Largest deleted file: /var/log/app.log (4.2 GB)"
       ],
       "interpretation": "Filesystem space remains allocated and cannot be reclaimed until those descriptors close.",
-      "recommendation": "Restart or signal the process to release deleted file handles and free disk space."
+      "recommendation": "Restart or signal the process to release deleted file handles and free disk space. To restart it: `systemctl restart api.service`."
     }
   ]
 }

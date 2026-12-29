@@ -1,5 +1,6 @@
 use crate::io::{DiskIoRate, ProcessIo, format_bytes};
 use crate::memory::MemoryContext;
+use crate::origin::Origin;
 use serde::Serialize;
 use sysinfo::ProcessStatus;
 
@@ -110,6 +111,7 @@ pub struct ProcessSnapshot<'a> {
     pub disk_io_rate: Option<DiskIoRate>,
     pub wchan: Option<&'a str>,
     pub memory_context: Option<&'a MemoryContext>,
+    pub origin: Option<&'a Origin>,
 }
 
 pub fn analyze_snapshot(snapshot: &ProcessSnapshot) -> Vec<Finding> {
@@ -201,6 +203,14 @@ fn check_child_processes(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>
             interpretation: "Elevated worker count that increases context switching overhead and process table consumption.".to_string(),
             recommendation: "Ensure child processes are properly reaped and pooled to avoid process table exhaustion.".to_string(),
         });
+    }
+}
+
+/// Adds the exact command to run when we know what manages the process.
+fn with_command(advice: &str, label: &str, command: Option<String>) -> String {
+    match command {
+        Some(command) => format!("{} {}: `{}`.", advice, label, command),
+        None => advice.to_string(),
     }
 }
 
@@ -314,7 +324,11 @@ fn check_cgroup_memory(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) 
                 format!("oom_kill counter: {}", kills),
             ],
             interpretation: "The counter is cumulative since the cgroup was created. It does not show when the kills happened, which processes were killed, or whether the cgroup limit or host-wide memory exhaustion caused them.".to_string(),
-            recommendation: "Check the kernel log for the victims and times (e.g. `journalctl -k -g 'killed process'`).".to_string(),
+            recommendation: with_command(
+                "Check the kernel log for the victims and times (e.g. `journalctl -k -g 'killed process'`).",
+                "Service or container logs",
+                snapshot.origin.map(Origin::logs_command),
+            ),
         });
     }
 }
@@ -556,7 +570,11 @@ fn check_deleted_open_files(snapshot: &ProcessSnapshot, findings: &mut Vec<Findi
             observation: obs_text,
             evidence,
             interpretation: "Filesystem space remains allocated and cannot be reclaimed until those descriptors close.".to_string(),
-            recommendation: "Restart or signal the process to release deleted file handles and free disk space.".to_string(),
+            recommendation: with_command(
+                "Restart or signal the process to release deleted file handles and free disk space.",
+                "To restart it",
+                snapshot.origin.and_then(Origin::restart_command),
+            ),
         });
     }
 }
@@ -719,12 +737,29 @@ pub fn redact_cmd(args: &[String]) -> Vec<String> {
     args.iter()
         .map(|arg| {
             // Shell scripts (`sh -c "..."`) hold several words in one argument
-            arg.split(' ')
-                .map(|word| redact_word(word, &mut redact_next))
-                .collect::<Vec<_>>()
-                .join(" ")
+            arg.split_inclusive(char::is_whitespace)
+                .map(|piece| {
+                    let word = piece.trim_end_matches(char::is_whitespace);
+                    redact_word(word, &mut redact_next) + &piece[word.len()..]
+                })
+                .collect::<String>()
         })
         .collect()
+}
+
+/// A masked command line that is safe to print on one line: control characters
+/// (newlines, terminal escapes) become spaces, and `max_chars` limits its length.
+pub fn display_cmd_line(args: &[String], max_chars: Option<usize>) -> String {
+    let line = redact_cmd(args)
+        .join(" ")
+        .split(|c: char| c.is_control() || c == ' ')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    match max_chars.and_then(|max| line.char_indices().nth(max)) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line,
+    }
 }
 
 fn redact_word(word: &str, redact_next: &mut bool) -> String {
@@ -819,6 +854,7 @@ mod tests {
             disk_io_rate: None,
             wchan: None,
             memory_context: None,
+            origin: None,
         }
     }
 
@@ -2101,5 +2137,36 @@ mod tests {
             ..Default::default()
         };
         assert!(analyze_snapshot(&dummy_snapshot(&io)).is_empty());
+    }
+
+    #[test]
+    fn test_recommendation_names_the_service_when_known() {
+        let io = ProcessIo {
+            open_files: vec!["/var/log/app.log (deleted)".to_string()],
+            ..Default::default()
+        };
+        let origin = Origin::Service {
+            unit: "nginx.service".to_string(),
+            user_manager: false,
+        };
+        let mut snapshot = dummy_snapshot(&io);
+        assert!(!analyze_snapshot(&snapshot)[0].recommendation.contains('`'));
+        snapshot.origin = Some(&origin);
+        assert!(
+            analyze_snapshot(&snapshot)[0]
+                .recommendation
+                .ends_with("To restart it: `systemctl restart nginx.service`.")
+        );
+    }
+
+    #[test]
+    fn test_display_cmd_line_is_one_safe_line() {
+        let args: Vec<String> = ["sh", "-c", "a\n\tb \u{1b}[31mé --token\nabc123"]
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        assert_eq!(display_cmd_line(&args, None), "sh -c a b [31mé --token ***");
+        assert_eq!(display_cmd_line(&args, Some(7)), "sh -c a…");
+        assert_eq!(redact_cmd(&args)[2], "a\n\tb \u{1b}[31mé --token\n***");
     }
 }
