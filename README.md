@@ -7,7 +7,7 @@
 **Surfaces what the OS can measure. You decide what it means.**
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v1.1.1-blue" alt="Release">
+  <img src="https://img.shields.io/badge/Release-v1.2.0-blue" alt="Release">
   <img src="https://img.shields.io/badge/Status-Active-brightgreen" alt="Status">
   <img src="https://img.shields.io/badge/Tests-156_passing-brightgreen" alt="Tests">
   <img src="https://img.shields.io/badge/Latency-14ms_warm-brightgreen" alt="Latency">
@@ -346,7 +346,7 @@ Use `--json` to integrate `procwhy` into monitoring agents, alerting pipelines, 
 
 ```json
 {
-  "procwhy_version": "1.1.1",
+  "procwhy_version": "1.2.0",
   "pid": 4812,
   "name": "node",
   "health": "warning",
