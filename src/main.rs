@@ -13,13 +13,13 @@ use heuristics::{
     generate_summary, redact_cmd, redact_env_var,
 };
 use io::{
-    DiskIoRate, format_bytes, format_bytes_rate, get_disk_io, get_fd_count, get_fd_limit,
-    get_process_io, get_wchan,
+    DiskIoRate, ListenQueue, format_bytes, format_bytes_rate, get_disk_io, get_fd_count,
+    get_fd_limit, get_process_io, get_wchan,
 };
 use memory::{MemoryContext, get_memory_context};
 use origin::{Origin, get_origin, short_id};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::thread;
@@ -114,6 +114,8 @@ pub struct JsonResources {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct JsonNetwork {
     pub total_connections: usize,
+    pub tcp_states: BTreeMap<String, usize>,
+    pub listen_queues: Vec<ListenQueue>,
     pub listeners: Vec<String>,
     pub outbound: Vec<String>,
     pub all_connections: Vec<String>,
@@ -440,6 +442,8 @@ fn main() -> Result<()> {
             },
             network: JsonNetwork {
                 total_connections: io.network_connections.len(),
+                tcp_states: io.tcp_states(),
+                listen_queues: io.listen_queues,
                 listeners,
                 outbound,
                 all_connections: io.network_connections,
@@ -656,6 +660,11 @@ fn main() -> Result<()> {
             for lis in &listeners {
                 writeln!(out, "  LISTEN     {}", lis.yellow())?;
             }
+        }
+        let states = io.tcp_states();
+        if states.keys().any(|s| s != "LISTEN" && s != "ESTABLISHED") {
+            let list: Vec<_> = states.iter().map(|(s, n)| format!("{} {}", n, s)).collect();
+            writeln!(out, "  STATES     {}", list.join(", "))?;
         }
         if !outbound.is_empty() {
             let ext_count = outbound
@@ -944,6 +953,8 @@ mod tests {
             },
             network: JsonNetwork {
                 total_connections: 1,
+                tcp_states: BTreeMap::new(),
+                listen_queues: vec![],
                 listeners: vec!["TCP 0.0.0.0:8080".to_string()],
                 outbound: vec![],
                 all_connections: vec!["TCP 0.0.0.0:8080 (LISTEN)".to_string()],

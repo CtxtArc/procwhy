@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::collections::HashSet;
 #[cfg(target_os = "linux")]
@@ -12,6 +13,15 @@ pub struct DeletedFile {
     pub size_bytes: u64,
 }
 
+/// Connections a listening socket has completed but the process hasn't accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListenQueue {
+    pub address: String,
+    pub waiting: u32,
+    /// The socket's backlog size, if `ss` is installed to report it.
+    pub capacity: Option<u32>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct ProcessIo {
     pub open_files: Vec<String>,
@@ -21,6 +31,39 @@ pub struct ProcessIo {
     /// The OS refused access to the descriptor table, so the lists above are
     /// empty because they are unknown, not because nothing is open.
     pub fd_access_denied: bool,
+    /// Listening sockets with at least one connection waiting (Linux).
+    pub listen_queues: Vec<ListenQueue>,
+}
+
+impl ProcessIo {
+    /// TCP connection count per state, e.g. `ESTABLISHED: 12`.
+    pub fn tcp_states(&self) -> BTreeMap<String, usize> {
+        let mut states = BTreeMap::new();
+        for conn in self
+            .network_connections
+            .iter()
+            .filter(|c| c.starts_with("TCP"))
+        {
+            if let Some((_, state)) = conn.trim_end_matches(')').rsplit_once(" (") {
+                *states.entry(state.to_string()).or_insert(0) += 1;
+            }
+        }
+        states
+    }
+}
+
+/// Finds a listener's capacity in `ss -Hltn` output. /proc doesn't expose it.
+#[cfg(any(target_os = "linux", test))]
+fn parse_listen_capacity(ss_output: &str, address: &str) -> Option<u32> {
+    let port = address.rsplit(':').next()?;
+    ss_output.lines().find_map(|line| {
+        // LISTEN 5 4 127.0.0.1:8080 0.0.0.0:*
+        let mut fields = line.split_whitespace().skip(2);
+        let capacity = fields.next()?.parse().ok()?;
+        let local = fields.next()?;
+        let is_match = local == address || local.strip_prefix("*:") == Some(port);
+        is_match.then_some(capacity)
+    })
 }
 
 /// True for unlinked paths that live in RAM (memfd, SysV and POSIX shared
@@ -244,6 +287,13 @@ pub fn get_process_io(pid: u32) -> ProcessIo {
     for entry in tcp_entries {
         if socket_inodes.contains(&entry.inode) {
             resolved_inodes.insert(entry.inode);
+            if entry.state == procfs::net::TcpState::Listen && entry.rx_queue > 0 {
+                io.listen_queues.push(ListenQueue {
+                    address: entry.local_address.to_string(),
+                    waiting: entry.rx_queue,
+                    capacity: None,
+                });
+            }
             let conn_str = if entry.state == procfs::net::TcpState::Listen {
                 format!("TCP {} (LISTEN)", entry.local_address)
             } else {
@@ -291,6 +341,16 @@ pub fn get_process_io(pid: u32) -> ProcessIo {
                 )
             };
             io.unix_sockets.push(sock_str);
+        }
+    }
+
+    // Rare enough that starting `ss` only when something is waiting costs nothing
+    if !io.listen_queues.is_empty()
+        && let Ok(out) = std::process::Command::new("ss").arg("-Hltn").output()
+    {
+        let ss = String::from_utf8_lossy(&out.stdout);
+        for queue in &mut io.listen_queues {
+            queue.capacity = parse_listen_capacity(&ss, &queue.address);
         }
     }
 
@@ -888,5 +948,32 @@ n/etc/hosts
     fn test_live_fd_limit() {
         assert!(get_fd_limit(std::process::id()).unwrap() > 0);
         assert_eq!(get_fd_limit(99999999), None);
+    }
+
+    #[test]
+    fn test_parse_listen_capacity() {
+        let ss = "LISTEN 5 4 127.0.0.1:8080 0.0.0.0:*\nLISTEN 0 511 *:80 *:*\n";
+        assert_eq!(parse_listen_capacity(ss, "127.0.0.1:8080"), Some(4));
+        assert_eq!(parse_listen_capacity(ss, "[::]:80"), Some(511));
+        assert_eq!(parse_listen_capacity(ss, "127.0.0.2:8080"), None);
+    }
+
+    #[test]
+    fn test_tcp_states() {
+        let io = ProcessIo {
+            network_connections: [
+                "TCP 1.1.1.1:1 -> 2.2.2.2:2 (CLOSE_WAIT)",
+                "TCP 1.1.1.1:3 -> 2.2.2.2:2 (CLOSE_WAIT)",
+                "TCP 0.0.0.0:80 (LISTEN)",
+                "UDP 0.0.0.0:53",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Default::default()
+        };
+        let states = io.tcp_states();
+        assert_eq!(states["CLOSE_WAIT"], 2);
+        assert_eq!(states["LISTEN"], 1);
+        assert_eq!(states.len(), 2);
     }
 }

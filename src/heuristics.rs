@@ -71,6 +71,8 @@ pub fn generate_summary(findings: &[Finding]) -> String {
             "HIGH DISK I/O" => "generating heavy disk throughput",
             "DELETED FILES" => "holding open file handles to deleted files",
             "PUBLIC LISTENER" => "publicly exposed on a wildcard interface",
+            "UNCLOSED SOCKETS" => "leaving disconnected sockets open",
+            "LISTEN BACKLOG" => "slow to accept incoming connections",
             "HIGH TCP CONNS" => "holding a high number of external connections",
             "LIMITED VISIBILITY" => "only partly visible without elevated privileges",
             "NEAR FD LIMIT" => "close to running out of file descriptors",
@@ -126,6 +128,8 @@ pub fn analyze_snapshot(snapshot: &ProcessSnapshot) -> Vec<Finding> {
     check_disk_io_rate(snapshot, &mut findings);
     check_wildcard_binds(snapshot, &mut findings);
     check_external_tcp_connections(snapshot, &mut findings);
+    check_close_wait(snapshot, &mut findings);
+    check_listen_queues(snapshot, &mut findings);
     check_deleted_open_files(snapshot, &mut findings);
     check_privileged_ports(snapshot, &mut findings);
     check_high_fd_count(snapshot, &mut findings);
@@ -508,6 +512,63 @@ fn check_external_tcp_connections(snapshot: &ProcessSnapshot, findings: &mut Vec
             recommendation: "Compare against the service's configured connection pool size. Investigate if connections are accumulating in TIME_WAIT or CLOSE_WAIT state.".to_string(),
         });
     }
+}
+
+/// CLOSE_WAIT is normally brief, so this many at once is unusual.
+const CLOSE_WAIT_WARN: usize = 10;
+
+fn check_close_wait(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
+    let states = snapshot.io.tcp_states();
+    let count = states.get("CLOSE_WAIT").copied().unwrap_or(0);
+    if count < CLOSE_WAIT_WARN {
+        return;
+    }
+    findings.push(Finding {
+        category: "UNCLOSED SOCKETS",
+        severity: Severity::Warning,
+        confidence: Confidence::Likely,
+        observation: format!("{} TCP connections are in CLOSE_WAIT.", count),
+        evidence: states.iter().map(|(s, n)| format!("{}: {}", s, n)).collect(),
+        interpretation: "The other side has closed these connections, but this process has not closed its end. They stay open until it does, so this usually means the application is not closing sockets, or is stuck before it gets to them. Each one uses a file descriptor.".to_string(),
+        recommendation: "Check that the application closes connections and response bodies on every path, including errors and timeouts. Run again to see whether the count grows.".to_string(),
+    });
+}
+
+/// With an unknown capacity, this many waiting connections is worth mentioning.
+const LISTEN_WAITING_WARN: u32 = 16;
+
+fn check_listen_queues(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
+    // Report the fullest queue; the others are in the evidence
+    let is_high = |q: &&crate::io::ListenQueue| match q.capacity {
+        Some(capacity) => q.waiting * 2 >= capacity.max(1),
+        None => q.waiting >= LISTEN_WAITING_WARN,
+    };
+    let queues: Vec<_> = snapshot.io.listen_queues.iter().filter(is_high).collect();
+    let is_full = |q: &crate::io::ListenQueue| q.capacity.is_some_and(|c| q.waiting >= c);
+    let Some(worst) = queues.iter().max_by_key(|q| (is_full(q), q.waiting)) else {
+        return;
+    };
+    let describe = |q: &crate::io::ListenQueue| match q.capacity {
+        Some(capacity) => format!(
+            "{}: {} waiting, capacity {}",
+            q.address, q.waiting, capacity
+        ),
+        None => format!("{}: {} waiting, capacity unknown", q.address, q.waiting),
+    };
+    findings.push(Finding {
+        category: "LISTEN BACKLOG",
+        severity: Severity::Warning,
+        confidence: Confidence::Confirmed,
+        observation: format!(
+            "{} connection(s) to {} are waiting to be accepted{}.",
+            worst.waiting,
+            worst.address,
+            if is_full(worst) { ", and the queue is full" } else { "" }
+        ),
+        evidence: queues.iter().map(|q| describe(q)).collect(),
+        interpretation: "Clients have connected but the process has not accepted them yet, so they see delays. When the queue is full, new connections are dropped and clients time out. A brief burst can also cause this.".to_string(),
+        recommendation: "Check whether the process is blocked or out of workers. If it only falls behind in short bursts, raise its listen backlog (and net.core.somaxconn, which caps it).".to_string(),
+    });
 }
 
 fn check_deleted_open_files(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
@@ -2168,5 +2229,47 @@ mod tests {
         assert_eq!(display_cmd_line(&args, None), "sh -c a b [31mé --token ***");
         assert_eq!(display_cmd_line(&args, Some(7)), "sh -c a…");
         assert_eq!(redact_cmd(&args)[2], "a\n\tb \u{1b}[31mé --token\n***");
+    }
+
+    #[test]
+    fn test_close_wait_boundary() {
+        for (count, fires) in [(9, false), (10, true)] {
+            let io = ProcessIo {
+                network_connections: (0..count)
+                    .map(|i| format!("TCP 127.0.0.1:80 -> 127.0.0.1:{} (CLOSE_WAIT)", 4000 + i))
+                    .collect(),
+                ..Default::default()
+            };
+            let findings = analyze_snapshot(&dummy_snapshot(&io));
+            assert_eq!(
+                findings.iter().any(|f| f.category == "UNCLOSED SOCKETS"),
+                fires
+            );
+        }
+    }
+
+    #[test]
+    fn test_listen_queue_thresholds() {
+        for (waiting, capacity, expected) in [
+            (1, Some(128), None),
+            (64, Some(128), Some(false)),
+            (5, Some(4), Some(true)),
+            (15, None, None),
+            (16, None, Some(false)),
+        ] {
+            let io = ProcessIo {
+                listen_queues: vec![crate::io::ListenQueue {
+                    address: "0.0.0.0:80".to_string(),
+                    waiting,
+                    capacity,
+                }],
+                ..Default::default()
+            };
+            let findings = analyze_snapshot(&dummy_snapshot(&io));
+            let full = findings
+                .first()
+                .map(|f| f.observation.contains("queue is full"));
+            assert_eq!(full, expected, "{waiting}/{capacity:?}");
+        }
     }
 }
