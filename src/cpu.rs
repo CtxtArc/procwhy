@@ -125,7 +125,7 @@ fn read_quotas(root: &Path, path: &str) -> Vec<CpuQuota> {
 fn parse_cpu_max(content: &str) -> Option<f64> {
     let (quota, period) = content.trim().split_once(' ')?;
     let (quota, period): (f64, f64) = (quota.parse().ok()?, period.parse().ok()?);
-    (period > 0.0).then(|| quota / period)
+    (period > 0.0).then_some(quota / period)
 }
 
 #[cfg(any(target_os = "linux", test))]
