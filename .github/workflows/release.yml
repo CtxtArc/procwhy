@@ -25,11 +25,11 @@ jobs:
             binary_name: procwhy
             asset_name: procwhy-aarch64-unknown-linux-gnu.tar.gz
             use_cross: true
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             binary_name: procwhy
             asset_name: procwhy-x86_64-apple-darwin.tar.gz
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             binary_name: procwhy
             asset_name: procwhy-aarch64-apple-darwin.tar.gz
