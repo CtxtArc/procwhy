@@ -6,10 +6,16 @@ mod memory;
 use anyhow::{Context, Result};
 use clap::Parser;
 use colored::*;
-use finder::{parse_target_query, resolve_pid, TargetQuery};
-use heuristics::{analyze_snapshot, generate_summary, redact_env_var, Confidence, Health, ProcessSnapshot, Severity};
-use io::{format_bytes, format_bytes_rate, get_disk_io, get_fd_count, get_process_io, get_wchan, DiskIoRate};
-use memory::{get_memory_context, MemoryContext};
+use finder::{TargetQuery, parse_target_query, resolve_pid};
+use heuristics::{
+    Confidence, Health, ProcessSnapshot, Severity, analyze_snapshot, generate_summary,
+    redact_env_var,
+};
+use io::{
+    DiskIoRate, format_bytes, format_bytes_rate, get_disk_io, get_fd_count, get_process_io,
+    get_wchan,
+};
+use memory::{MemoryContext, get_memory_context};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -21,7 +27,11 @@ use sysinfo::{Pid, System, Users};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser)]
-#[command(author, version, about = "Turn raw OS telemetry into actionable process diagnoses")]
+#[command(
+    author,
+    version,
+    about = "Turn raw OS telemetry into actionable process diagnoses"
+)]
 struct Cli {
     /// PID, process name (e.g. 'node'), or port (e.g. ':8080') to inspect
     #[arg(value_name = "TARGET")]
@@ -186,15 +196,18 @@ pub fn get_process_user(pid: u32, proc_uid: Option<&sysinfo::Uid>, users: &Users
     let mut uid_num = proc_uid.and_then(|u| u.to_string().parse::<u32>().ok());
 
     #[cfg(target_os = "linux")]
-    if uid_num.is_none() {
-        if let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", pid)) {
-            for line in status.lines() {
-                if line.starts_with("Uid:") {
-                    if let Some(u) = line.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok()) {
-                        uid_num = Some(u);
-                        break;
-                    }
-                }
+    if uid_num.is_none()
+        && let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", pid))
+    {
+        for line in status.lines() {
+            if line.starts_with("Uid:")
+                && let Some(u) = line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse::<u32>().ok())
+            {
+                uid_num = Some(u);
+                break;
             }
         }
     }
@@ -247,7 +260,12 @@ fn run_benchmark() -> Result<()> {
     println!("\n{:<14} {:?}", "Cold startup:", cold_dur);
     println!("{:<14} {:?}", "Warm (p50):", p50);
     println!("{:<14} {:?}", "Warm (p95):", p95);
-    println!("\n{}", "Verdict: Well within the <500ms incident latency budget.".green().bold());
+    println!(
+        "\n{}",
+        "Verdict: Well within the <500ms incident latency budget."
+            .green()
+            .bold()
+    );
 
     Ok(())
 }
@@ -439,7 +457,11 @@ fn main() -> Result<()> {
         header_suffix,
         display_cmd.dimmed()
     )?;
-    writeln!(out, "{}", "────────────────────────────────────────────────────────────".dimmed())?;
+    writeln!(
+        out,
+        "{}",
+        "────────────────────────────────────────────────────────────".dimmed()
+    )?;
 
     // --- HEALTH ---
     let health_str = match health {
@@ -464,7 +486,11 @@ fn main() -> Result<()> {
             .iter()
             .map(|node| {
                 if node.pid == target_pid {
-                    format!("{} ({})", node.name.green().bold(), node.pid.to_string().bold())
+                    format!(
+                        "{} ({})",
+                        node.name.green().bold(),
+                        node.pid.to_string().bold()
+                    )
                 } else {
                     format!("{} ({})", node.name.dimmed(), node.pid.to_string().dimmed())
                 }
@@ -524,11 +550,7 @@ fn main() -> Result<()> {
     // --- DIAGNOSTICS ---
     writeln!(out, "\n{}", "DIAGNOSTICS".bold().blue())?;
     if findings.is_empty() {
-        writeln!(
-            out,
-            "  {}",
-            "No anomalies detected.".green()
-        )?;
+        writeln!(out, "  {}", "No anomalies detected.".green())?;
     } else {
         for finding in &findings {
             let conf_badge = match finding.confidence {
@@ -544,15 +566,30 @@ fn main() -> Result<()> {
             };
 
             writeln!(out, "  {} [{}]  {}", sev_str, cat_str, conf_badge)?;
-            writeln!(out, "    {:<16} {}", "Observation:".dimmed(), finding.observation)?;
+            writeln!(
+                out,
+                "    {:<16} {}",
+                "Observation:".dimmed(),
+                finding.observation
+            )?;
 
             if !finding.evidence.is_empty() {
                 let ev_line = finding.evidence.join(" | ");
                 writeln!(out, "    {:<16} {}", "Evidence:".dimmed(), ev_line)?;
             }
 
-            writeln!(out, "    {:<16} {}", "Interpretation:".dimmed(), finding.interpretation)?;
-            writeln!(out, "    {:<16} {}", "Recommendation:".dimmed(), finding.recommendation)?;
+            writeln!(
+                out,
+                "    {:<16} {}",
+                "Interpretation:".dimmed(),
+                finding.interpretation
+            )?;
+            writeln!(
+                out,
+                "    {:<16} {}",
+                "Recommendation:".dimmed(),
+                finding.recommendation
+            )?;
             writeln!(out)?;
         }
     }
@@ -578,8 +615,16 @@ fn main() -> Result<()> {
             }
         }
         if !outbound.is_empty() {
-            let ext_count = outbound.iter().filter(|c| !c.contains("127.0.0.1") && !c.contains("[::1]")).count();
-            writeln!(out, "  OUTBOUND   {} connections ({} external)", outbound.len(), ext_count)?;
+            let ext_count = outbound
+                .iter()
+                .filter(|c| !c.contains("127.0.0.1") && !c.contains("[::1]"))
+                .count();
+            writeln!(
+                out,
+                "  OUTBOUND   {} connections ({} external)",
+                outbound.len(),
+                ext_count
+            )?;
         }
         if cli.all {
             for net in &io.network_connections {
@@ -711,15 +756,15 @@ fn should_use_pager(no_pager: bool) -> bool {
     if std::env::var("PROCWHY_NO_PAGER").is_ok() {
         return false;
     }
-    if let Ok(pager) = std::env::var("PAGER") {
-        if pager == "cat" || pager.trim().is_empty() {
-            return false;
-        }
+    if let Ok(pager) = std::env::var("PAGER")
+        && (pager == "cat" || pager.trim().is_empty())
+    {
+        return false;
     }
-    if let Ok(term) = std::env::var("TERM") {
-        if term == "dumb" {
-            return false;
-        }
+    if let Ok(term) = std::env::var("TERM")
+        && term == "dumb"
+    {
+        return false;
     }
     std::io::stdout().is_terminal()
 }

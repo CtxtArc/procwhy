@@ -92,7 +92,6 @@ pub fn generate_summary(findings: &[Finding]) -> String {
     }
 }
 
-
 pub struct ProcessSnapshot<'a> {
     pub pid: u32,
     pub name: &'a str,
@@ -110,7 +109,6 @@ pub struct ProcessSnapshot<'a> {
     pub memory_context: Option<&'a MemoryContext>,
 }
 
-
 pub fn analyze_snapshot(snapshot: &ProcessSnapshot) -> Vec<Finding> {
     let mut findings = Vec::new();
 
@@ -127,7 +125,7 @@ pub fn analyze_snapshot(snapshot: &ProcessSnapshot) -> Vec<Finding> {
     check_high_fd_count(snapshot, &mut findings);
     check_child_processes(snapshot, &mut findings);
 
-    findings.sort_by(|a, b| b.severity.cmp(&a.severity));
+    findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
     findings
 }
 
@@ -154,7 +152,6 @@ fn check_wchan_and_state(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>
         });
     }
 }
-
 
 fn check_disk_io_rate(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
     if let Some(rate) = snapshot.disk_io_rate {
@@ -246,10 +243,20 @@ fn check_cgroup_memory(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) 
         && limit.working_set_percent() >= CGROUP_LIMIT_WARN_PERCENT
     {
         let mut evidence = vec![
-            format!("Limit: {} (set on {})", format_bytes(limit.limit_bytes), limit.path),
+            format!(
+                "Limit: {} (set on {})",
+                format_bytes(limit.limit_bytes),
+                limit.path
+            ),
             format!("Working set: {}", format_bytes(limit.working_set_bytes)),
-            format!("Total usage including page cache: {}", format_bytes(limit.usage_bytes)),
-            format!("This process (RSS): {}", format_bytes(snapshot.memory_bytes)),
+            format!(
+                "Total usage including page cache: {}",
+                format_bytes(limit.usage_bytes)
+            ),
+            format!(
+                "This process (RSS): {}",
+                format_bytes(snapshot.memory_bytes)
+            ),
         ];
         evidence.extend(oom_evidence(ctx));
 
@@ -440,9 +447,8 @@ fn check_external_tcp_connections(snapshot: &ProcessSnapshot, findings: &mut Vec
 
     for conn in &snapshot.io.network_connections {
         if conn.starts_with("TCP") && !conn.contains("LISTEN") {
-            let is_local = conn.contains("127.0.0.1")
-                || conn.contains("[::1]")
-                || conn.contains("localhost");
+            let is_local =
+                conn.contains("127.0.0.1") || conn.contains("[::1]") || conn.contains("localhost");
 
             if !is_local && (conn.contains("->") || conn.contains("ESTABLISHED")) {
                 external_count += 1;
@@ -534,17 +540,15 @@ fn check_deleted_open_files(snapshot: &ProcessSnapshot, findings: &mut Vec<Findi
     }
 }
 
-
 fn check_privileged_ports(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
     let mut priv_ports = Vec::new();
 
     for conn in &snapshot.io.network_connections {
-        if conn.contains("LISTEN") {
-            if let Some(port) = extract_port(conn) {
-                if port < 1024 {
-                    priv_ports.push((port, conn.clone()));
-                }
-            }
+        if conn.contains("LISTEN")
+            && let Some(port) = extract_port(conn)
+            && port < 1024
+        {
+            priv_ports.push((port, conn.clone()));
         }
     }
 
@@ -554,10 +558,16 @@ fn check_privileged_ports(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding
             category: "PRIVILEGED PORT",
             severity: Severity::Info,
             confidence: Confidence::Confirmed,
-            observation: format!("Bound to privileged system port {} ({}).", sample.0, sample.1),
+            observation: format!(
+                "Bound to privileged system port {} ({}).",
+                sample.0, sample.1
+            ),
             evidence: vec![format!("Privileged port: {}", sample.0)],
-            interpretation: "Required CAP_NET_BIND_SERVICE or superuser capabilities at bind time.".to_string(),
-            recommendation: "Ensure least-privilege principles are followed if running as a non-root service.".to_string(),
+            interpretation: "Required CAP_NET_BIND_SERVICE or superuser capabilities at bind time."
+                .to_string(),
+            recommendation:
+                "Ensure least-privilege principles are followed if running as a non-root service."
+                    .to_string(),
         });
     }
 }
@@ -604,19 +614,29 @@ fn extract_port(conn: &str) -> Option<u16> {
 
 pub fn redact_env_var(env_str: &str) -> String {
     let sensitive_keys = [
-        "KEY", "SECRET", "TOKEN", "PASS", "PASSWORD", "AUTH", "CREDENTIAL", "PRIVATE", "APIKEY",
-        "DATABASE_URL", "CERT", "SIGNATURE",
+        "KEY",
+        "SECRET",
+        "TOKEN",
+        "PASS",
+        "PASSWORD",
+        "AUTH",
+        "CREDENTIAL",
+        "PRIVATE",
+        "APIKEY",
+        "DATABASE_URL",
+        "CERT",
+        "SIGNATURE",
     ];
 
     if let Some((k, v)) = env_str.split_once('=') {
         // Check for embedded URI credentials: e.g. http://user:pass@host
         if v.contains("://") && v.contains('@') {
-            if let Some(at_idx) = v.rfind('@') {
-                if let Some(colon_idx) = v[..at_idx].rfind(':') {
-                    let proto_end = v.find("://").map(|i| i + 3).unwrap_or(0);
-                    if colon_idx > proto_end {
-                        return format!("{}={}:***{}", k, &v[..colon_idx], &v[at_idx..]);
-                    }
+            if let Some(at_idx) = v.rfind('@')
+                && let Some(colon_idx) = v[..at_idx].rfind(':')
+            {
+                let proto_end = v.find("://").map(|i| i + 3).unwrap_or(0);
+                if colon_idx > proto_end {
+                    return format!("{}={}:***{}", k, &v[..colon_idx], &v[at_idx..]);
                 }
             }
             return format!("{}=*** [REDACTED]", k);
@@ -681,8 +701,15 @@ mod tests {
         snapshot.memory_bytes = 600;
 
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.iter().any(|f| f.category == "HIGH MEMORY PRESSURE"));
-        let f = findings.iter().find(|f| f.category == "HIGH MEMORY PRESSURE").unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.category == "HIGH MEMORY PRESSURE")
+        );
+        let f = findings
+            .iter()
+            .find(|f| f.category == "HIGH MEMORY PRESSURE")
+            .unwrap();
         // Warning (not Critical) — RSS/host-RAM alone cannot reliably predict OOM events
         assert_eq!(f.severity, Severity::Warning);
         assert_eq!(f.confidence, Confidence::Likely);
@@ -796,9 +823,17 @@ mod tests {
         let findings = analyze_snapshot(&snapshot);
 
         assert!(findings.iter().any(|f| f.category == "DELETED FILES"));
-        let deleted_finding = findings.iter().find(|f| f.category == "DELETED FILES").unwrap();
+        let deleted_finding = findings
+            .iter()
+            .find(|f| f.category == "DELETED FILES")
+            .unwrap();
         assert_eq!(deleted_finding.confidence, Confidence::Confirmed);
-        assert!(deleted_finding.evidence.iter().any(|e| e.contains("4.0 GB")));
+        assert!(
+            deleted_finding
+                .evidence
+                .iter()
+                .any(|e| e.contains("4.0 GB"))
+        );
     }
 
     #[test]
@@ -838,7 +873,10 @@ mod tests {
         snapshot.cpu_usage = 95.0;
         let findings = analyze_snapshot(&snapshot);
         assert!(findings.iter().any(|f| f.category == "CPU PEGGING"));
-        let f = findings.iter().find(|f| f.category == "CPU PEGGING").unwrap();
+        let f = findings
+            .iter()
+            .find(|f| f.category == "CPU PEGGING")
+            .unwrap();
         assert_eq!(f.severity, Severity::Warning);
         assert_eq!(f.confidence, Confidence::Likely);
         // Just below threshold: no finding
@@ -873,7 +911,6 @@ mod tests {
         let findings2 = analyze_snapshot(&snapshot);
         assert!(!findings2.iter().any(|f| f.category == "HIGH FD COUNT"));
     }
-
 
     #[test]
     fn test_redact_sensitive_environment_variables() {
@@ -1034,8 +1071,12 @@ mod tests {
         snapshot.total_system_memory_bytes = 1000;
         snapshot.memory_bytes = 199; // 19.9%
         let findings = analyze_snapshot(&snapshot);
-        assert!(!findings.iter().any(|f| f.category == "HIGH RAM" || f.category == "HIGH MEMORY PRESSURE"),
-            "19.9% RAM must produce no memory finding");
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.category == "HIGH RAM" || f.category == "HIGH MEMORY PRESSURE"),
+            "19.9% RAM must produce no memory finding"
+        );
     }
 
     #[test]
@@ -1045,11 +1086,17 @@ mod tests {
         snapshot.total_system_memory_bytes = 1000;
         snapshot.memory_bytes = 200; // exactly 20%
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.iter().any(|f| f.category == "HIGH RAM"),
-            "20% RAM must trigger HIGH RAM");
+        assert!(
+            findings.iter().any(|f| f.category == "HIGH RAM"),
+            "20% RAM must trigger HIGH RAM"
+        );
         // HIGH RAM and HIGH MEMORY PRESSURE are mutually exclusive branches
-        assert!(!findings.iter().any(|f| f.category == "HIGH MEMORY PRESSURE"),
-            "20% must NOT trigger HIGH MEMORY PRESSURE (that requires >= 50%)");
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.category == "HIGH MEMORY PRESSURE"),
+            "20% must NOT trigger HIGH MEMORY PRESSURE (that requires >= 50%)"
+        );
     }
 
     #[test]
@@ -1059,10 +1106,16 @@ mod tests {
         snapshot.total_system_memory_bytes = 1000;
         snapshot.memory_bytes = 500; // exactly 50%
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.iter().any(|f| f.category == "HIGH MEMORY PRESSURE"),
-            "50% RAM must trigger HIGH MEMORY PRESSURE");
-        assert!(!findings.iter().any(|f| f.category == "HIGH RAM"),
-            "HIGH MEMORY PRESSURE and HIGH RAM must be mutually exclusive");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.category == "HIGH MEMORY PRESSURE"),
+            "50% RAM must trigger HIGH MEMORY PRESSURE"
+        );
+        assert!(
+            !findings.iter().any(|f| f.category == "HIGH RAM"),
+            "HIGH MEMORY PRESSURE and HIGH RAM must be mutually exclusive"
+        );
     }
 
     #[test]
@@ -1073,8 +1126,12 @@ mod tests {
         snapshot.total_system_memory_bytes = 0;
         snapshot.memory_bytes = 1024;
         let findings = analyze_snapshot(&snapshot);
-        assert!(!findings.iter().any(|f| f.category == "HIGH RAM" || f.category == "HIGH MEMORY PRESSURE"),
-            "Zero total memory must produce no memory findings");
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.category == "HIGH RAM" || f.category == "HIGH MEMORY PRESSURE"),
+            "Zero total memory must produce no memory findings"
+        );
     }
 
     // ── CPU pegging — boundary tests ──────────────────────────────────────
@@ -1085,8 +1142,10 @@ mod tests {
         let mut snapshot = dummy_snapshot(&io);
         snapshot.cpu_usage = 89.99;
         let findings = analyze_snapshot(&snapshot);
-        assert!(!findings.iter().any(|f| f.category == "CPU PEGGING"),
-            "89.99% CPU must not trigger CPU PEGGING");
+        assert!(
+            !findings.iter().any(|f| f.category == "CPU PEGGING"),
+            "89.99% CPU must not trigger CPU PEGGING"
+        );
     }
 
     #[test]
@@ -1095,8 +1154,10 @@ mod tests {
         let mut snapshot = dummy_snapshot(&io);
         snapshot.cpu_usage = 90.0;
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.iter().any(|f| f.category == "CPU PEGGING"),
-            "Exactly 90% CPU must trigger CPU PEGGING");
+        assert!(
+            findings.iter().any(|f| f.category == "CPU PEGGING"),
+            "Exactly 90% CPU must trigger CPU PEGGING"
+        );
     }
 
     #[test]
@@ -1106,9 +1167,14 @@ mod tests {
         snapshot.cpu_usage = 99.0;
         snapshot.wchan = Some("do_sys_poll");
         let findings = analyze_snapshot(&snapshot);
-        let f = findings.iter().find(|f| f.category == "CPU PEGGING").unwrap();
-        assert!(f.evidence.iter().any(|e| e.contains("do_sys_poll")),
-            "CPU PEGGING evidence must include the active wchan");
+        let f = findings
+            .iter()
+            .find(|f| f.category == "CPU PEGGING")
+            .unwrap();
+        assert!(
+            f.evidence.iter().any(|e| e.contains("do_sys_poll")),
+            "CPU PEGGING evidence must include the active wchan"
+        );
     }
 
     // ── D-state hang ──────────────────────────────────────────────────────
@@ -1120,9 +1186,14 @@ mod tests {
         snapshot.status = ProcessStatus::UninterruptibleDiskSleep;
         snapshot.wchan = None;
         let findings = analyze_snapshot(&snapshot);
-        let f = findings.iter().find(|f| f.category == "D-STATE HANG").unwrap();
-        assert!(f.observation.contains("disk/driver I/O"),
-            "D-state without wchan must use fallback text 'disk/driver I/O'");
+        let f = findings
+            .iter()
+            .find(|f| f.category == "D-STATE HANG")
+            .unwrap();
+        assert!(
+            f.observation.contains("disk/driver I/O"),
+            "D-state without wchan must use fallback text 'disk/driver I/O'"
+        );
     }
 
     #[test]
@@ -1134,8 +1205,10 @@ mod tests {
         snapshot.cpu_usage = 0.0;
         snapshot.wchan = Some("futex_do_wait");
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.is_empty(),
-            "Idle daemon sleeping on futex must produce zero findings");
+        assert!(
+            findings.is_empty(),
+            "Idle daemon sleeping on futex must produce zero findings"
+        );
     }
 
     // ── Zombie — all three detection paths ────────────────────────────────
@@ -1146,8 +1219,10 @@ mod tests {
         let mut snapshot = dummy_snapshot(&io);
         snapshot.name = "<defunct>";
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.iter().any(|f| f.category == "ZOMBIE PROCESS"),
-            "Name '<defunct>' must trigger ZOMBIE PROCESS");
+        assert!(
+            findings.iter().any(|f| f.category == "ZOMBIE PROCESS"),
+            "Name '<defunct>' must trigger ZOMBIE PROCESS"
+        );
     }
 
     #[test]
@@ -1157,8 +1232,10 @@ mod tests {
         let mut snapshot = dummy_snapshot(&io);
         snapshot.cmd = &cmd;
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.iter().any(|f| f.category == "ZOMBIE PROCESS"),
-            "Cmd containing '<defunct>' must trigger ZOMBIE PROCESS");
+        assert!(
+            findings.iter().any(|f| f.category == "ZOMBIE PROCESS"),
+            "Cmd containing '<defunct>' must trigger ZOMBIE PROCESS"
+        );
     }
 
     #[test]
@@ -1168,9 +1245,14 @@ mod tests {
         snapshot.status = ProcessStatus::Zombie;
         snapshot.parent_pid = Some(42);
         let findings = analyze_snapshot(&snapshot);
-        let f = findings.iter().find(|f| f.category == "ZOMBIE PROCESS").unwrap();
-        assert!(f.recommendation.contains("42"),
-            "Zombie recommendation must reference the parent PID");
+        let f = findings
+            .iter()
+            .find(|f| f.category == "ZOMBIE PROCESS")
+            .unwrap();
+        assert!(
+            f.recommendation.contains("42"),
+            "Zombie recommendation must reference the parent PID"
+        );
     }
 
     #[test]
@@ -1180,9 +1262,14 @@ mod tests {
         snapshot.status = ProcessStatus::Zombie;
         snapshot.parent_pid = None;
         let findings = analyze_snapshot(&snapshot);
-        let f = findings.iter().find(|f| f.category == "ZOMBIE PROCESS").unwrap();
-        assert!(f.recommendation.contains("unknown parent"),
-            "Zombie with no parent must say 'unknown parent'");
+        let f = findings
+            .iter()
+            .find(|f| f.category == "ZOMBIE PROCESS")
+            .unwrap();
+        assert!(
+            f.recommendation.contains("unknown parent"),
+            "Zombie with no parent must say 'unknown parent'"
+        );
     }
 
     // ── Disk I/O — boundary tests ─────────────────────────────────────────
@@ -1196,8 +1283,10 @@ mod tests {
             write_bytes_per_sec: 9.99 * 1024.0 * 1024.0, // 19.99 MB/s total
         });
         let findings = analyze_snapshot(&snapshot);
-        assert!(!findings.iter().any(|f| f.category == "HIGH DISK I/O"),
-            "19.99 MB/s must not trigger HIGH DISK I/O");
+        assert!(
+            !findings.iter().any(|f| f.category == "HIGH DISK I/O"),
+            "19.99 MB/s must not trigger HIGH DISK I/O"
+        );
     }
 
     #[test]
@@ -1209,8 +1298,10 @@ mod tests {
             write_bytes_per_sec: 0.0,
         });
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.iter().any(|f| f.category == "HIGH DISK I/O"),
-            "Exactly 20 MB/s must trigger HIGH DISK I/O");
+        assert!(
+            findings.iter().any(|f| f.category == "HIGH DISK I/O"),
+            "Exactly 20 MB/s must trigger HIGH DISK I/O"
+        );
     }
 
     #[test]
@@ -1232,8 +1323,10 @@ mod tests {
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
-        assert!(!findings.iter().any(|f| f.category == "PUBLIC LISTENER"),
-            "127.0.0.1:8080 must NOT be flagged as PUBLIC LISTENER");
+        assert!(
+            !findings.iter().any(|f| f.category == "PUBLIC LISTENER"),
+            "127.0.0.1:8080 must NOT be flagged as PUBLIC LISTENER"
+        );
     }
 
     #[test]
@@ -1244,8 +1337,10 @@ mod tests {
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
-        assert!(!findings.iter().any(|f| f.category == "PUBLIC LISTENER"),
-            "[::1] loopback must NOT be PUBLIC LISTENER");
+        assert!(
+            !findings.iter().any(|f| f.category == "PUBLIC LISTENER"),
+            "[::1] loopback must NOT be PUBLIC LISTENER"
+        );
     }
 
     #[test]
@@ -1256,8 +1351,10 @@ mod tests {
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.iter().any(|f| f.category == "PUBLIC LISTENER"),
-            "[::]:443 wildcard must be PUBLIC LISTENER");
+        assert!(
+            findings.iter().any(|f| f.category == "PUBLIC LISTENER"),
+            "[::]:443 wildcard must be PUBLIC LISTENER"
+        );
     }
 
     #[test]
@@ -1268,8 +1365,10 @@ mod tests {
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.iter().any(|f| f.category == "PUBLIC LISTENER"),
-            "TCP *:3000 must be PUBLIC LISTENER");
+        assert!(
+            findings.iter().any(|f| f.category == "PUBLIC LISTENER"),
+            "TCP *:3000 must be PUBLIC LISTENER"
+        );
     }
 
     #[test]
@@ -1283,24 +1382,36 @@ mod tests {
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
-        let count = findings.iter().filter(|f| f.category == "PUBLIC LISTENER").count();
-        assert_eq!(count, 1, "Multiple wildcard binds must produce exactly one PUBLIC LISTENER finding");
-        let f = findings.iter().find(|f| f.category == "PUBLIC LISTENER").unwrap();
-        assert!(f.observation.contains("2"), "Observation must mention the count when > 1");
+        let count = findings
+            .iter()
+            .filter(|f| f.category == "PUBLIC LISTENER")
+            .count();
+        assert_eq!(
+            count, 1,
+            "Multiple wildcard binds must produce exactly one PUBLIC LISTENER finding"
+        );
+        let f = findings
+            .iter()
+            .find(|f| f.category == "PUBLIC LISTENER")
+            .unwrap();
+        assert!(
+            f.observation.contains("2"),
+            "Observation must mention the count when > 1"
+        );
     }
 
     #[test]
     fn test_established_conn_does_not_trigger_public_listener() {
         let io = ProcessIo {
-            network_connections: vec![
-                "TCP 0.0.0.0:12345 -> 1.2.3.4:443 (ESTABLISHED)".to_string(),
-            ],
+            network_connections: vec!["TCP 0.0.0.0:12345 -> 1.2.3.4:443 (ESTABLISHED)".to_string()],
             ..Default::default()
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
-        assert!(!findings.iter().any(|f| f.category == "PUBLIC LISTENER"),
-            "ESTABLISHED connections must not trigger PUBLIC LISTENER");
+        assert!(
+            !findings.iter().any(|f| f.category == "PUBLIC LISTENER"),
+            "ESTABLISHED connections must not trigger PUBLIC LISTENER"
+        );
     }
 
     // ── External TCP connections ───────────────────────────────────────────
@@ -1311,11 +1422,16 @@ mod tests {
         let conns: Vec<String> = (1u16..=10)
             .map(|i| format!("TCP 10.0.0.1:5{i:04} -> 1.2.3.{i}:443 (ESTABLISHED)"))
             .collect();
-        let io = ProcessIo { network_connections: conns, ..Default::default() };
+        let io = ProcessIo {
+            network_connections: conns,
+            ..Default::default()
+        };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
-        assert!(!findings.iter().any(|f| f.category == "HIGH TCP CONNS"),
-            "Exactly 10 external connections must NOT trigger HIGH TCP CONNS");
+        assert!(
+            !findings.iter().any(|f| f.category == "HIGH TCP CONNS"),
+            "Exactly 10 external connections must NOT trigger HIGH TCP CONNS"
+        );
     }
 
     #[test]
@@ -1323,11 +1439,16 @@ mod tests {
         let conns: Vec<String> = (1u16..=11)
             .map(|i| format!("TCP 10.0.0.1:5{i:04} -> 1.2.3.{i}:443 (ESTABLISHED)"))
             .collect();
-        let io = ProcessIo { network_connections: conns, ..Default::default() };
+        let io = ProcessIo {
+            network_connections: conns,
+            ..Default::default()
+        };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.iter().any(|f| f.category == "HIGH TCP CONNS"),
-            "11 external connections must trigger HIGH TCP CONNS");
+        assert!(
+            findings.iter().any(|f| f.category == "HIGH TCP CONNS"),
+            "11 external connections must trigger HIGH TCP CONNS"
+        );
     }
 
     #[test]
@@ -1335,11 +1456,16 @@ mod tests {
         let conns: Vec<String> = (1u16..=15)
             .map(|i| format!("TCP 127.0.0.1:5{i:04} -> 127.0.0.1:8080 (ESTABLISHED)"))
             .collect();
-        let io = ProcessIo { network_connections: conns, ..Default::default() };
+        let io = ProcessIo {
+            network_connections: conns,
+            ..Default::default()
+        };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
-        assert!(!findings.iter().any(|f| f.category == "HIGH TCP CONNS"),
-            "Loopback connections must not count toward HIGH TCP CONNS");
+        assert!(
+            !findings.iter().any(|f| f.category == "HIGH TCP CONNS"),
+            "Loopback connections must not count toward HIGH TCP CONNS"
+        );
     }
 
     #[test]
@@ -1347,11 +1473,16 @@ mod tests {
         let conns: Vec<String> = (1u16..=15)
             .map(|i| format!("TCP 0.0.0.0:{i} (LISTEN)"))
             .collect();
-        let io = ProcessIo { network_connections: conns, ..Default::default() };
+        let io = ProcessIo {
+            network_connections: conns,
+            ..Default::default()
+        };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
-        assert!(!findings.iter().any(|f| f.category == "HIGH TCP CONNS"),
-            "LISTEN sockets must not count as external connections");
+        assert!(
+            !findings.iter().any(|f| f.category == "HIGH TCP CONNS"),
+            "LISTEN sockets must not count as external connections"
+        );
     }
 
     // ── Deleted files ─────────────────────────────────────────────────────
@@ -1368,8 +1499,10 @@ mod tests {
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.iter().any(|f| f.category == "DELETED FILES"),
-            "open_files fallback must detect '(deleted)' strings");
+        assert!(
+            findings.iter().any(|f| f.category == "DELETED FILES"),
+            "open_files fallback must detect '(deleted)' strings"
+        );
     }
 
     #[test]
@@ -1381,8 +1514,10 @@ mod tests {
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
-        assert!(!findings.iter().any(|f| f.category == "DELETED FILES"),
-            "Regular open files must not trigger DELETED FILES");
+        assert!(
+            !findings.iter().any(|f| f.category == "DELETED FILES"),
+            "Regular open files must not trigger DELETED FILES"
+        );
     }
 
     #[test]
@@ -1397,9 +1532,15 @@ mod tests {
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
-        let f = findings.iter().find(|f| f.category == "DELETED FILES").unwrap();
+        let f = findings
+            .iter()
+            .find(|f| f.category == "DELETED FILES")
+            .unwrap();
         let all_text = format!("{} {}", f.observation, f.evidence.join(" "));
-        assert!(all_text.contains("512.0 MB"), "Finding must report the deleted file size");
+        assert!(
+            all_text.contains("512.0 MB"),
+            "Finding must report the deleted file size"
+        );
     }
 
     // ── Privileged ports ──────────────────────────────────────────────────
@@ -1411,8 +1552,10 @@ mod tests {
             ..Default::default()
         };
         let findings = analyze_snapshot(&dummy_snapshot(&io));
-        assert!(findings.iter().any(|f| f.category == "PRIVILEGED PORT"),
-            "Port 1023 must be PRIVILEGED PORT");
+        assert!(
+            findings.iter().any(|f| f.category == "PRIVILEGED PORT"),
+            "Port 1023 must be PRIVILEGED PORT"
+        );
     }
 
     #[test]
@@ -1422,8 +1565,10 @@ mod tests {
             ..Default::default()
         };
         let findings = analyze_snapshot(&dummy_snapshot(&io));
-        assert!(!findings.iter().any(|f| f.category == "PRIVILEGED PORT"),
-            "Port 1024 must NOT be PRIVILEGED PORT (threshold is < 1024)");
+        assert!(
+            !findings.iter().any(|f| f.category == "PRIVILEGED PORT"),
+            "Port 1024 must NOT be PRIVILEGED PORT (threshold is < 1024)"
+        );
     }
 
     #[test]
@@ -1435,8 +1580,10 @@ mod tests {
             ..Default::default()
         };
         let findings = analyze_snapshot(&dummy_snapshot(&io));
-        assert!(!findings.iter().any(|f| f.category == "PRIVILEGED PORT"),
-            "Connecting TO port 80 must not trigger PRIVILEGED PORT (only LISTEN matters)");
+        assert!(
+            !findings.iter().any(|f| f.category == "PRIVILEGED PORT"),
+            "Connecting TO port 80 must not trigger PRIVILEGED PORT (only LISTEN matters)"
+        );
     }
 
     // ── High FD count ─────────────────────────────────────────────────────
@@ -1451,21 +1598,34 @@ mod tests {
         let mut snapshot = dummy_snapshot(&io);
         snapshot.fd_count = 300; // real count (300) dominates io-sum (3)
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.iter().any(|f| f.category == "HIGH FD COUNT"),
-            "fd_count=300 must trigger HIGH FD COUNT even when io-sum is 3");
-        let f = findings.iter().find(|f| f.category == "HIGH FD COUNT").unwrap();
-        assert!(f.observation.contains("300"), "Observation must use real fd_count=300");
+        assert!(
+            findings.iter().any(|f| f.category == "HIGH FD COUNT"),
+            "fd_count=300 must trigger HIGH FD COUNT even when io-sum is 3"
+        );
+        let f = findings
+            .iter()
+            .find(|f| f.category == "HIGH FD COUNT")
+            .unwrap();
+        assert!(
+            f.observation.contains("300"),
+            "Observation must use real fd_count=300"
+        );
     }
 
     #[test]
     fn test_fd_count_zero_uses_io_sum_fallback() {
         let sockets: Vec<String> = (0..260).map(|i| format!("s{}", i)).collect();
-        let io = ProcessIo { unix_sockets: sockets, ..Default::default() };
+        let io = ProcessIo {
+            unix_sockets: sockets,
+            ..Default::default()
+        };
         let mut snapshot = dummy_snapshot(&io);
         snapshot.fd_count = 0; // signals "not measured"
         let findings = analyze_snapshot(&snapshot);
-        assert!(findings.iter().any(|f| f.category == "HIGH FD COUNT"),
-            "fd_count=0 with 260 unix_sockets must use io-sum fallback and trigger HIGH FD COUNT");
+        assert!(
+            findings.iter().any(|f| f.category == "HIGH FD COUNT"),
+            "fd_count=0 with 260 unix_sockets must use io-sum fallback and trigger HIGH FD COUNT"
+        );
     }
 
     // ── Findings severity sort order ──────────────────────────────────────
@@ -1482,8 +1642,12 @@ mod tests {
         snapshot.cpu_usage = 99.0;
         let findings = analyze_snapshot(&snapshot);
         for w in findings.windows(2) {
-            assert!(w[0].severity >= w[1].severity,
-                "Severity must be non-ascending: {:?} before {:?}", w[0].severity, w[1].severity);
+            assert!(
+                w[0].severity >= w[1].severity,
+                "Severity must be non-ascending: {:?} before {:?}",
+                w[0].severity,
+                w[1].severity
+            );
         }
     }
 
@@ -1492,21 +1656,31 @@ mod tests {
     #[test]
     fn test_redact_bearer_auth_header() {
         let result = redact_env_var("AUTHORIZATION=Bearer eyJhbGciOiJSUzI1NiJ9.payload.sig");
-        assert!(result.contains("*** [REDACTED]"), "Bearer token must be redacted: {}", result);
+        assert!(
+            result.contains("*** [REDACTED]"),
+            "Bearer token must be redacted: {}",
+            result
+        );
     }
 
     #[test]
     fn test_redact_github_token_keeps_prefix() {
         let result = redact_env_var("GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz012345");
-        assert!(result.starts_with("GITHUB_TOKEN=ghp_*** [REDACTED]"),
-            "ghp_ prefix must be preserved: {}", result);
+        assert!(
+            result.starts_with("GITHUB_TOKEN=ghp_*** [REDACTED]"),
+            "ghp_ prefix must be preserved: {}",
+            result
+        );
     }
 
     #[test]
     fn test_redact_openai_key_keeps_sk_prefix() {
         let result = redact_env_var("OPENAI_API_KEY=sk-projXYZ1234567890");
-        assert!(result.starts_with("OPENAI_API_KEY=sk-*** [REDACTED]"),
-            "sk- prefix must be preserved: {}", result);
+        assert!(
+            result.starts_with("OPENAI_API_KEY=sk-*** [REDACTED]"),
+            "sk- prefix must be preserved: {}",
+            result
+        );
     }
 
     #[test]
@@ -1518,7 +1692,12 @@ mod tests {
             "LANG=en_US.UTF-8",
             "SHELL=/bin/bash",
         ] {
-            assert_eq!(redact_env_var(var), *var, "Safe env var must not be modified: {}", var);
+            assert_eq!(
+                redact_env_var(var),
+                *var,
+                "Safe env var must not be modified: {}",
+                var
+            );
         }
     }
 
@@ -1530,14 +1709,20 @@ mod tests {
     #[test]
     fn test_redact_uri_without_credentials_unchanged() {
         let result = redact_env_var("BASE_URL=https://api.example.com/v1");
-        assert_eq!(result, "BASE_URL=https://api.example.com/v1",
-            "URI without credentials must not be mangled");
+        assert_eq!(
+            result, "BASE_URL=https://api.example.com/v1",
+            "URI without credentials must not be mangled"
+        );
     }
 
     #[test]
     fn test_redact_tls_cert_key() {
         let result = redact_env_var("TLS_CERT_KEY=-----BEGIN RSA PRIVATE KEY-----");
-        assert!(result.contains("*** [REDACTED]"), "TLS_CERT_KEY must be redacted: {}", result);
+        assert!(
+            result.contains("*** [REDACTED]"),
+            "TLS_CERT_KEY must be redacted: {}",
+            result
+        );
     }
 
     // ── Health::from_findings — all four levels ───────────────────────────
@@ -1558,7 +1743,11 @@ mod tests {
             interpretation: String::new(),
             recommendation: String::new(),
         };
-        let findings = vec![make(Severity::Warning), make(Severity::Critical), make(Severity::Info)];
+        let findings = vec![
+            make(Severity::Warning),
+            make(Severity::Critical),
+            make(Severity::Info),
+        ];
         assert_eq!(Health::from_findings(&findings), Health::Critical);
     }
 
@@ -1612,7 +1801,11 @@ mod tests {
         assert_eq!(findings[0].severity, Severity::Warning);
         assert_eq!(findings[0].confidence, Confidence::Likely);
         assert!(findings[0].observation.contains("93.8%"));
-        assert!(findings[0].evidence.contains(&"OOM score: 700 (adj 0)".to_string()));
+        assert!(
+            findings[0]
+                .evidence
+                .contains(&"OOM score: 700 (adj 0)".to_string())
+        );
     }
 
     #[test]
@@ -1622,7 +1815,11 @@ mod tests {
             let ctx = cgroup_context(working_set, Some(1000), 0);
             let mut snapshot = dummy_snapshot(&io);
             snapshot.memory_context = Some(&ctx);
-            assert_eq!(!analyze_snapshot(&snapshot).is_empty(), fires, "{working_set}/1000");
+            assert_eq!(
+                !analyze_snapshot(&snapshot).is_empty(),
+                fires,
+                "{working_set}/1000"
+            );
         }
     }
 
@@ -1653,9 +1850,7 @@ mod tests {
             analyze_snapshot(&snapshot)[0].evidence.join(" | ")
         };
         assert!(evidence(Some(&cgroup_context(0, None, 0))).contains("Cgroup memory limit: none"));
-        assert!(
-            evidence(Some(&MemoryContext::default())).contains("Cgroup memory limit: unknown")
-        );
+        assert!(evidence(Some(&MemoryContext::default())).contains("Cgroup memory limit: unknown"));
         assert!(evidence(None).contains("could not be measured"));
     }
 }

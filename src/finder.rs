@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use sysinfo::{Pid, System};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,14 +15,18 @@ pub fn parse_target_query(target_arg: Option<&str>, port_flag: Option<u16>) -> R
 
     let target = match target_arg {
         Some(t) if !t.trim().is_empty() => t.trim(),
-        _ => bail!("No target specified. Provide a PID, process name (e.g. 'node'), or port (e.g. ':8080')."),
+        _ => bail!(
+            "No target specified. Provide a PID, process name (e.g. 'node'), or port (e.g. ':8080')."
+        ),
     };
 
     // Case 1: ':8080' or 'port:8080'
-    if let Some(port_str) = target.strip_prefix(':').or_else(|| target.strip_prefix("port:")) {
-        if let Ok(port) = port_str.parse::<u16>() {
-            return Ok(TargetQuery::Port(port));
-        }
+    if let Some(port_str) = target
+        .strip_prefix(':')
+        .or_else(|| target.strip_prefix("port:"))
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return Ok(TargetQuery::Port(port));
     }
 
     // Case 2: Pure integer (e.g. '1234')
@@ -43,12 +47,15 @@ pub fn resolve_pid(query: &TargetQuery, sys: &System) -> Result<u32> {
                 Ok(*pid)
             } else {
                 // Check if this integer happened to be an active listening port
-                if *pid <= 65535 {
-                    if let Ok(resolved) = resolve_pid_by_port(*pid as u16, sys) {
-                        return Ok(resolved);
-                    }
+                if *pid <= 65535
+                    && let Ok(resolved) = resolve_pid_by_port(*pid as u16, sys)
+                {
+                    return Ok(resolved);
                 }
-                bail!("PID {} not found. Are you sure the process is running?", pid);
+                bail!(
+                    "PID {} not found. Are you sure the process is running?",
+                    pid
+                );
             }
         }
         TargetQuery::Port(port) => resolve_pid_by_port(*port, sys),
@@ -188,12 +195,10 @@ pub fn resolve_pid_by_port(port: u16, _sys: &System) -> Result<u32> {
                             if let Some(inode_str) = target_str
                                 .strip_prefix("socket:[")
                                 .and_then(|s| s.strip_suffix(']'))
+                                && let Ok(inode) = inode_str.parse::<u64>()
+                                && let Some(&is_listen) = matching_inodes.get(&inode)
                             {
-                                if let Ok(inode) = inode_str.parse::<u64>() {
-                                    if let Some(&is_listen) = matching_inodes.get(&inode) {
-                                        candidate_pids.push((pid, is_listen));
-                                    }
-                                }
+                                candidate_pids.push((pid, is_listen));
                             }
                         }
                     }
@@ -217,7 +222,6 @@ pub fn resolve_pid_by_port(port: u16, _sys: &System) -> Result<u32> {
     Ok(candidate_pids[0].0)
 }
 
-
 #[cfg(target_os = "macos")]
 pub fn resolve_pid_by_port(port: u16, _sys: &System) -> Result<u32> {
     use std::process::Command;
@@ -234,10 +238,10 @@ pub fn resolve_pid_by_port(port: u16, _sys: &System) -> Result<u32> {
     if let Ok(output) = output {
         let stdout = String::from_utf8_lossy(&output.stdout);
         for line in stdout.lines() {
-            if let Some(pid_str) = line.strip_prefix('p') {
-                if let Ok(pid) = pid_str.parse::<u32>() {
-                    return Ok(pid);
-                }
+            if let Some(pid_str) = line.strip_prefix('p')
+                && let Ok(pid) = pid_str.parse::<u32>()
+            {
+                return Ok(pid);
             }
         }
     }
@@ -302,9 +306,15 @@ mod tests {
     #[test]
     fn test_parse_target_query_no_target_errors() {
         let result = parse_target_query(None, None);
-        assert!(result.is_err(), "No target and no port flag must return an error");
+        assert!(
+            result.is_err(),
+            "No target and no port flag must return an error"
+        );
         let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("No target specified"), "Error must mention 'No target specified'");
+        assert!(
+            msg.contains("No target specified"),
+            "Error must mention 'No target specified'"
+        );
     }
 
     #[test]
@@ -316,31 +326,43 @@ mod tests {
     #[test]
     fn test_parse_target_query_whitespace_only_errors() {
         let result = parse_target_query(Some("   "), None);
-        assert!(result.is_err(), "Whitespace-only target must return an error");
+        assert!(
+            result.is_err(),
+            "Whitespace-only target must return an error"
+        );
     }
 
     #[test]
     fn test_parse_target_query_port_flag_takes_precedence_over_positional() {
         // Even if a positional target is also given, --port flag wins
         let q = parse_target_query(Some("node"), Some(8080)).unwrap();
-        assert_eq!(q, TargetQuery::Port(8080),
-            "--port flag must take precedence over positional target");
+        assert_eq!(
+            q,
+            TargetQuery::Port(8080),
+            "--port flag must take precedence over positional target"
+        );
     }
 
     #[test]
     fn test_parse_target_query_port_prefix_out_of_u16_range_is_name() {
         // ":99999" — port_str "99999" is > u16::MAX, parse fails → treated as Name
         let q = parse_target_query(Some(":99999"), None).unwrap();
-        assert_eq!(q, TargetQuery::Name(":99999".to_string()),
-            "Port value exceeding u16::MAX must fall through to Name");
+        assert_eq!(
+            q,
+            TargetQuery::Name(":99999".to_string()),
+            "Port value exceeding u16::MAX must fall through to Name"
+        );
     }
 
     #[test]
     fn test_parse_target_query_port_colon_prefix_with_name() {
         // "port:myservice" — not a number → treated as Name
         let q = parse_target_query(Some("port:myservice"), None).unwrap();
-        assert_eq!(q, TargetQuery::Name("port:myservice".to_string()),
-            "Non-numeric port:X target must be treated as a Name");
+        assert_eq!(
+            q,
+            TargetQuery::Name("port:myservice".to_string()),
+            "Non-numeric port:X target must be treated as a Name"
+        );
     }
 
     #[test]

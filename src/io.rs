@@ -31,7 +31,11 @@ pub struct DiskIoRate {
 }
 
 impl DiskIoRate {
-    pub fn calculate(start: Option<DiskIoStats>, end: Option<DiskIoStats>, duration_secs: f64) -> Option<Self> {
+    pub fn calculate(
+        start: Option<DiskIoStats>,
+        end: Option<DiskIoStats>,
+        duration_secs: f64,
+    ) -> Option<Self> {
         if duration_secs <= 0.0 {
             return None;
         }
@@ -198,15 +202,15 @@ pub fn get_process_io(pid: u32) -> ProcessIo {
 
     // Collect UNIX sockets
     let mut unix_entries = Vec::new();
-    if let Ok(ref proc) = proc_res {
-        if let Ok(unix) = proc.unix() {
-            unix_entries.extend(unix);
-        }
+    if let Ok(ref proc) = proc_res
+        && let Ok(unix) = proc.unix()
+    {
+        unix_entries.extend(unix);
     }
-    if unix_entries.is_empty() {
-        if let Ok(unix) = procfs::net::unix() {
-            unix_entries.extend(unix);
-        }
+    if unix_entries.is_empty()
+        && let Ok(unix) = procfs::net::unix()
+    {
+        unix_entries.extend(unix);
     }
 
     // Match socket inodes
@@ -231,13 +235,12 @@ pub fn get_process_io(pid: u32) -> ProcessIo {
     for entry in udp_entries {
         if socket_inodes.contains(&entry.inode) {
             resolved_inodes.insert(entry.inode);
-            let conn_str = if entry.remote_address.port() == 0
-                || entry.remote_address.ip().is_unspecified()
-            {
-                format!("UDP {}", entry.local_address)
-            } else {
-                format!("UDP {} -> {}", entry.local_address, entry.remote_address)
-            };
+            let conn_str =
+                if entry.remote_address.port() == 0 || entry.remote_address.ip().is_unspecified() {
+                    format!("UDP {}", entry.local_address)
+                } else {
+                    format!("UDP {} -> {}", entry.local_address, entry.remote_address)
+                };
             io.network_connections.push(conn_str);
         }
     }
@@ -289,11 +292,11 @@ pub fn get_process_io(pid: u32) -> ProcessIo {
         .args(["-p", &pid.to_string(), "-F", "pftPTn"])
         .output();
 
-    if let Ok(out) = output {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return parse_lsof_output(&stdout);
-        }
+    if let Ok(out) = output
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return parse_lsof_output(&stdout);
     }
 
     // Fallback to tabular lsof
@@ -301,11 +304,11 @@ pub fn get_process_io(pid: u32) -> ProcessIo {
         .args(["-p", &pid.to_string()])
         .output();
 
-    if let Ok(out) = output_tabular {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return parse_lsof_output(&stdout);
-        }
+    if let Ok(out) = output_tabular
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return parse_lsof_output(&stdout);
     }
 
     ProcessIo::default()
@@ -567,8 +570,16 @@ n/var/log/syslog
 ";
         let io = parse_lsof_output(sample);
         assert_eq!(io.network_connections.len(), 2);
-        assert!(io.network_connections.iter().any(|c| c.contains("LISTEN") && c.contains("8080")));
-        assert!(io.network_connections.iter().any(|c| c.contains("ESTABLISHED")));
+        assert!(
+            io.network_connections
+                .iter()
+                .any(|c| c.contains("LISTEN") && c.contains("8080"))
+        );
+        assert!(
+            io.network_connections
+                .iter()
+                .any(|c| c.contains("ESTABLISHED"))
+        );
         assert_eq!(io.unix_sockets.len(), 1);
         assert_eq!(io.unix_sockets[0], "/run/user/1000/systemd/private");
         assert_eq!(io.open_files.len(), 1);
@@ -599,7 +610,9 @@ node     1234  app    5r   REG    8,1     1024  123 /srv/app/index.js
         let io = get_process_io(self_pid);
         // The test process itself has stdin/stdout/stderr open at minimum
         assert!(
-            !io.open_files.is_empty() || !io.unix_sockets.is_empty() || !io.network_connections.is_empty(),
+            !io.open_files.is_empty()
+                || !io.unix_sockets.is_empty()
+                || !io.network_connections.is_empty(),
             "Self-process must have at least one open file descriptor visible"
         );
     }
@@ -650,15 +663,24 @@ node     1234  app    5r   REG    8,1     1024  123 /srv/app/index.js
 
     #[test]
     fn test_format_bytes_rate_gigabytes() {
-        assert_eq!(format_bytes_rate(2.0 * 1024.0 * 1024.0 * 1024.0), "2.00 GB/s");
+        assert_eq!(
+            format_bytes_rate(2.0 * 1024.0 * 1024.0 * 1024.0),
+            "2.00 GB/s"
+        );
     }
 
     // ── DiskIoRate::calculate ─────────────────────────────────────────────
 
     #[test]
     fn test_disk_io_rate_calculate_normal_delta() {
-        let start = Some(DiskIoStats { read_bytes: 0, write_bytes: 0 });
-        let end = Some(DiskIoStats { read_bytes: 1024, write_bytes: 512 });
+        let start = Some(DiskIoStats {
+            read_bytes: 0,
+            write_bytes: 0,
+        });
+        let end = Some(DiskIoStats {
+            read_bytes: 1024,
+            write_bytes: 512,
+        });
         let rate = DiskIoRate::calculate(start, end, 1.0).unwrap();
         assert!((rate.read_bytes_per_sec - 1024.0).abs() < 0.01);
         assert!((rate.write_bytes_per_sec - 512.0).abs() < 0.01);
@@ -666,31 +688,57 @@ node     1234  app    5r   REG    8,1     1024  123 /srv/app/index.js
 
     #[test]
     fn test_disk_io_rate_calculate_zero_duration_returns_none() {
-        let start = Some(DiskIoStats { read_bytes: 0, write_bytes: 0 });
-        let end = Some(DiskIoStats { read_bytes: 1024, write_bytes: 0 });
-        assert!(DiskIoRate::calculate(start, end, 0.0).is_none(),
-            "Zero duration must return None to avoid divide-by-zero");
+        let start = Some(DiskIoStats {
+            read_bytes: 0,
+            write_bytes: 0,
+        });
+        let end = Some(DiskIoStats {
+            read_bytes: 1024,
+            write_bytes: 0,
+        });
+        assert!(
+            DiskIoRate::calculate(start, end, 0.0).is_none(),
+            "Zero duration must return None to avoid divide-by-zero"
+        );
     }
 
     #[test]
     fn test_disk_io_rate_calculate_saturating_sub_on_counter_wrap() {
         // If end < start (counter reset / wraparound), saturating_sub gives 0
-        let start = Some(DiskIoStats { read_bytes: 1000, write_bytes: 500 });
-        let end = Some(DiskIoStats { read_bytes: 100, write_bytes: 50 });
+        let start = Some(DiskIoStats {
+            read_bytes: 1000,
+            write_bytes: 500,
+        });
+        let end = Some(DiskIoStats {
+            read_bytes: 100,
+            write_bytes: 50,
+        });
         let rate = DiskIoRate::calculate(start, end, 1.0).unwrap();
-        assert_eq!(rate.read_bytes_per_sec, 0.0, "Counter wrap must produce 0 read rate");
-        assert_eq!(rate.write_bytes_per_sec, 0.0, "Counter wrap must produce 0 write rate");
+        assert_eq!(
+            rate.read_bytes_per_sec, 0.0,
+            "Counter wrap must produce 0 read rate"
+        );
+        assert_eq!(
+            rate.write_bytes_per_sec, 0.0,
+            "Counter wrap must produce 0 write rate"
+        );
     }
 
     #[test]
     fn test_disk_io_rate_calculate_none_start_returns_none() {
-        let end = Some(DiskIoStats { read_bytes: 1024, write_bytes: 0 });
+        let end = Some(DiskIoStats {
+            read_bytes: 1024,
+            write_bytes: 0,
+        });
         assert!(DiskIoRate::calculate(None, end, 1.0).is_none());
     }
 
     #[test]
     fn test_disk_io_rate_calculate_none_end_returns_none() {
-        let start = Some(DiskIoStats { read_bytes: 0, write_bytes: 0 });
+        let start = Some(DiskIoStats {
+            read_bytes: 0,
+            write_bytes: 0,
+        });
         assert!(DiskIoRate::calculate(start, None, 1.0).is_none());
     }
 
@@ -705,10 +753,14 @@ tREG
 n/var/log/app.log (deleted)
 ";
         let io = parse_lsof_output(sample);
-        assert!(io.open_files.iter().any(|f| f.contains("deleted")),
-            "Deleted file must appear in open_files");
-        assert!(io.deleted_files.iter().any(|d| d.path.contains("deleted")),
-            "Deleted file must appear in deleted_files");
+        assert!(
+            io.open_files.iter().any(|f| f.contains("deleted")),
+            "Deleted file must appear in open_files"
+        );
+        assert!(
+            io.deleted_files.iter().any(|d| d.path.contains("deleted")),
+            "Deleted file must appear in deleted_files"
+        );
     }
 
     #[test]
@@ -721,8 +773,13 @@ PUDP
 n0.0.0.0:53
 ";
         let io = parse_lsof_output(sample);
-        assert!(io.network_connections.iter().any(|c| c.contains("UDP") && c.contains("53")),
-            "UDP socket must be classified as a network connection: {:?}", io.network_connections);
+        assert!(
+            io.network_connections
+                .iter()
+                .any(|c| c.contains("UDP") && c.contains("53")),
+            "UDP socket must be classified as a network connection: {:?}",
+            io.network_connections
+        );
     }
 
     #[test]
@@ -746,7 +803,13 @@ tREG
 n/etc/hosts
 ";
         let io = parse_lsof_output(sample);
-        assert_eq!(io.open_files.iter().filter(|f| f.as_str() == "/etc/hosts").count(), 1,
-            "Duplicate open file entries must be deduplicated");
+        assert_eq!(
+            io.open_files
+                .iter()
+                .filter(|f| f.as_str() == "/etc/hosts")
+                .count(),
+            1,
+            "Duplicate open file entries must be deduplicated"
+        );
     }
 }
