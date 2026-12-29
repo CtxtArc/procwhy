@@ -4,6 +4,7 @@ mod heuristics;
 mod io;
 mod memory;
 mod origin;
+mod watch;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -27,6 +28,7 @@ use std::io::IsTerminal;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Pid, ProcessRefreshKind, System, UpdateKind, Users};
+use watch::{Sample, WatchReport};
 
 /// Longest command line shown in the header without --all.
 const MAX_CMD_CHARS: usize = 200;
@@ -60,6 +62,10 @@ struct Cli {
     #[arg(short, long)]
     benchmark: bool,
 
+    /// Sample for this long first (e.g. 30s, 5m) and report what keeps growing
+    #[arg(short, long, value_name = "DURATION", value_parser = watch::parse_duration)]
+    watch: Option<Duration>,
+
     /// Do not pipe output into a pager (e.g. less)
     #[arg(long)]
     no_pager: bool,
@@ -79,6 +85,7 @@ pub struct JsonReport {
     pub ancestry: Vec<JsonAncestryNode>,
     pub diagnostics: Vec<heuristics::Finding>,
     pub resources: JsonResources,
+    pub growth: Option<WatchReport>,
     pub network: JsonNetwork,
     pub unix_sockets: Vec<String>,
     pub open_files: Vec<String>,
@@ -282,6 +289,50 @@ fn run_benchmark() -> Result<()> {
     Ok(())
 }
 
+/// Samples the process until `duration` has passed. Fails if it exits first.
+fn watch_process(sys: &mut System, pid: Pid, duration: Duration) -> Result<WatchReport> {
+    if std::io::stderr().is_terminal() {
+        eprintln!("Watching PID {} for {}s...", pid, duration.as_secs());
+    }
+    let raw_pid = pid.as_u32();
+    let start_time = sys.process(pid).map(|p| p.start_time());
+    let interval = watch::sample_interval(duration);
+    let started = Instant::now();
+    let mut samples = Vec::new();
+    let mut last_sample = Duration::ZERO;
+
+    loop {
+        let alive = sys.refresh_process_specifics(pid, ProcessRefreshKind::new().with_memory());
+        let process = sys
+            .process(pid)
+            // A different start time means the PID was reused
+            .filter(|p| alive && Some(p.start_time()) == start_time)
+            .with_context(|| {
+                format!(
+                    "PID {} exited after {:.0}s of watching.",
+                    pid,
+                    started.elapsed().as_secs_f64()
+                )
+            })?;
+        last_sample = last_sample.max(started.elapsed());
+        samples.push(Sample {
+            memory_bytes: process.memory(),
+            // 0 means the count couldn't be read
+            descriptors: Some(get_fd_count(raw_pid) as u64).filter(|&n| n > 0),
+            threads: watch::get_thread_count(raw_pid),
+        });
+
+        // Scheduled from the start, so slow samples don't add up to drift
+        let next = interval * samples.len() as u32;
+        if next > duration {
+            break;
+        }
+        thread::sleep(next.saturating_sub(started.elapsed()));
+    }
+
+    Ok(watch::analyze(&samples, last_sample))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -297,6 +348,16 @@ fn main() -> Result<()> {
 
     let target_pid = resolve_pid(&query, &mut sys)?;
     let pid = Pid::from_u32(target_pid);
+
+    let growth = match cli.watch {
+        Some(duration) => {
+            let report = watch_process(&mut sys, pid, duration)?;
+            // Start the CPU sample below from now, not from before the watch
+            sys.refresh_processes();
+            Some(report)
+        }
+        None => None,
+    };
 
     // Initial snapshot for CPU & disk I/O delta
     let quotas_t0 = get_cpu_quotas(target_pid);
@@ -370,6 +431,7 @@ fn main() -> Result<()> {
         memory_context: memory_context.as_ref(),
         origin: origin.as_ref(),
         cpu_context: Some(&cpu_context),
+        growth: growth.as_ref(),
     };
     let findings = analyze_snapshot(&snapshot);
     let health = Health::from_findings(&findings);
@@ -450,6 +512,7 @@ fn main() -> Result<()> {
                 memory_context,
                 cpu_context: Some(cpu_context),
             },
+            growth,
             network: JsonNetwork {
                 total_connections: io.network_connections.len(),
                 tcp_states: io.tcp_states(),
@@ -615,6 +678,27 @@ fn main() -> Result<()> {
     writeln!(out, "  Status     {:?}", process.status())?;
     if let Some(ref chan) = wchan {
         writeln!(out, "  Wait Chan  {}", chan.dimmed())?;
+    }
+
+    // --- GROWTH ---
+    if let Some(report) = &growth {
+        let title = format!("GROWTH ({:.0}s)", report.seconds);
+        writeln!(out, "\n{}", title.bold().blue())?;
+        for t in &report.trends {
+            let verdict = if t.growing {
+                format!("growing, about {} per hour", t.metric.format(t.per_hour)).yellow()
+            } else {
+                "no steady growth".dimmed()
+            };
+            writeln!(
+                out,
+                "  {:<10} {} → {}  {}",
+                t.metric.label(),
+                t.metric.format(t.start),
+                t.metric.format(t.end),
+                verdict
+            )?;
+        }
     }
 
     // --- DIAGNOSTICS ---
@@ -981,6 +1065,7 @@ mod tests {
                 memory_context: None,
                 cpu_context: None,
             },
+            growth: None,
             network: JsonNetwork {
                 total_connections: 1,
                 tcp_states: BTreeMap::new(),

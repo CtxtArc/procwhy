@@ -2,6 +2,7 @@ use crate::cpu::CpuContext;
 use crate::io::{DiskIoRate, ProcessIo, format_bytes};
 use crate::memory::MemoryContext;
 use crate::origin::Origin;
+use crate::watch::{Metric, WatchReport};
 use serde::Serialize;
 use sysinfo::ProcessStatus;
 
@@ -68,6 +69,9 @@ pub fn generate_summary(findings: &[Finding]) -> String {
             "HIGH RAM" => "consuming significant system RAM",
             "NEAR CGROUP LIMIT" => "running close to its cgroup memory limit",
             "CGROUP OOM KILLS" => "in a cgroup with recorded OOM kills",
+            "GROWING MEMORY" => "steadily using more memory",
+            "GROWING FD COUNT" => "steadily opening more file descriptors",
+            "GROWING THREADS" => "steadily starting more threads",
             "CPU THROTTLED" => "held back by its cgroup CPU limit",
             "CPU STALLS" => "in a cgroup that is waiting for CPU time",
             "MEMORY STALLS" => "in a cgroup that is stalling on memory",
@@ -120,6 +124,7 @@ pub struct ProcessSnapshot<'a> {
     pub memory_context: Option<&'a MemoryContext>,
     pub origin: Option<&'a Origin>,
     pub cpu_context: Option<&'a CpuContext>,
+    pub growth: Option<&'a WatchReport>,
 }
 
 pub fn analyze_snapshot(snapshot: &ProcessSnapshot) -> Vec<Finding> {
@@ -130,6 +135,7 @@ pub fn analyze_snapshot(snapshot: &ProcessSnapshot) -> Vec<Finding> {
     check_wchan_and_state(snapshot, &mut findings);
     check_cgroup_memory(snapshot, &mut findings);
     check_memory_usage(snapshot, &mut findings);
+    check_growth(snapshot, &mut findings);
     check_cpu_usage(snapshot, &mut findings);
     check_cpu_throttling(snapshot, &mut findings);
     check_pressure(snapshot, &mut findings);
@@ -449,6 +455,80 @@ fn check_cpu_usage(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
             interpretation: "Sustained high CPU utilization observed during the sampling window. The process was actively scheduled rather than waiting on I/O or a lock. Root cause — busy-loop, heavy computation, or a spinning lock — cannot be determined from scheduler metrics alone.".to_string(),
             recommendation: "Capture a stack profile (e.g. `perf top -p <pid>` or `pstack <pid>`) to identify the hot code path before drawing conclusions.".to_string(),
         });
+    }
+}
+
+fn check_growth(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
+    let Some(report) = snapshot.growth else {
+        return;
+    };
+    for trend in report.trends.iter().filter(|t| t.growing) {
+        // How much is left before a known limit stops the growth
+        let headroom = match trend.metric {
+            Metric::Memory => snapshot
+                .memory_context
+                .and_then(|c| c.cgroup.as_ref()?.limit.as_ref())
+                .map(|l| l.limit_bytes.saturating_sub(l.working_set_bytes)),
+            Metric::Descriptors => snapshot
+                .fd_limit
+                .map(|l| l.saturating_sub(snapshot.fd_count as u64)),
+            Metric::Threads => None,
+        };
+        let (category, interpretation, recommendation) = match trend.metric {
+            Metric::Memory => (
+                "GROWING MEMORY",
+                "Memory rose throughout the sampling window. This can be a leak, but caches filling up and a process warming up look the same over a short time.",
+                "Watch for longer under steady load (e.g. --watch 10m). If it never levels off, take a heap profile.",
+            ),
+            Metric::Descriptors => (
+                "GROWING FD COUNT",
+                "Open descriptors rose throughout the sampling window. Under steady load this usually means files or sockets are not being closed. Rising load looks the same.",
+                "Watch for longer under steady load. Use --all to see which files or sockets are piling up.",
+            ),
+            Metric::Threads => (
+                "GROWING THREADS",
+                "The thread count rose throughout the sampling window. Threads may be blocked, or started without a limit. Rising load looks the same.",
+                "Watch for longer under steady load, then take a thread dump to see what the threads are waiting for.",
+            ),
+        };
+        let mut evidence = vec![
+            format!(
+                "Rate: about {} per hour",
+                trend.metric.format(trend.per_hour)
+            ),
+            format!("{} samples over {:.0}s", report.samples, report.seconds),
+        ];
+        if let Some(headroom) = headroom {
+            let seconds = headroom as f64 / trend.per_hour * 3600.0;
+            evidence.push(format!(
+                "At this rate, the limit is reached in about {}",
+                format_rough_duration(seconds)
+            ));
+        }
+        findings.push(Finding {
+            category,
+            severity: Severity::Warning,
+            confidence: Confidence::Possible,
+            observation: format!(
+                "{} grew from {} to {} in {:.0} seconds.",
+                trend.metric.label(),
+                trend.metric.format(trend.start),
+                trend.metric.format(trend.end),
+                report.seconds
+            ),
+            evidence,
+            interpretation: interpretation.to_string(),
+            recommendation: recommendation.to_string(),
+        });
+    }
+}
+
+fn format_rough_duration(seconds: f64) -> String {
+    match seconds {
+        s if s < 120.0 => format!("{:.0} seconds", s),
+        s if s < 7200.0 => format!("{:.0} minutes", s / 60.0),
+        s if s < 172_800.0 => format!("{:.0} hours", s / 3600.0),
+        s => format!("{:.0} days", s / 86_400.0),
     }
 }
 
@@ -1005,6 +1085,7 @@ mod tests {
             memory_context: None,
             origin: None,
             cpu_context: None,
+            growth: None,
         }
     }
 
@@ -2398,5 +2479,40 @@ mod tests {
             let categories: Vec<_> = findings.iter().map(|f| f.category).collect();
             assert_eq!(categories, expected);
         }
+    }
+
+    #[test]
+    fn test_growth_findings_estimate_time_to_the_limit() {
+        let trend = |metric, growing| crate::watch::Trend {
+            metric,
+            start: 100.0,
+            end: 200.0,
+            per_hour: 1200.0,
+            growing,
+        };
+        let report = WatchReport {
+            seconds: 30.0,
+            samples: 30,
+            trends: vec![
+                trend(Metric::Descriptors, true),
+                trend(Metric::Threads, false),
+            ],
+        };
+        let io = ProcessIo::default();
+        let mut snapshot = dummy_snapshot(&io);
+        snapshot.fd_count = 200;
+        snapshot.fd_limit = Some(1000);
+        snapshot.growth = Some(&report);
+        let findings = analyze_snapshot(&snapshot);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].category, "GROWING FD COUNT");
+        assert_eq!(findings[0].confidence, Confidence::Possible);
+        // 800 left at 1200 per hour
+        assert!(
+            findings[0]
+                .evidence
+                .iter()
+                .any(|e| e.ends_with("about 40 minutes"))
+        );
     }
 }
