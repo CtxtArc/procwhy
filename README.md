@@ -9,7 +9,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Release-v1.1.0-blue" alt="Release">
   <img src="https://img.shields.io/badge/Status-Active-brightgreen" alt="Status">
-  <img src="https://img.shields.io/badge/Tests-116_passing-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-126_passing-brightgreen" alt="Tests">
   <img src="https://img.shields.io/badge/Latency-14ms_warm-brightgreen" alt="Latency">
   <img src="https://img.shields.io/badge/License-MIT-blue" alt="License">
   <img src="https://img.shields.io/badge/Platform-Linux_%7C_macOS-lightgrey" alt="Platform">
@@ -43,8 +43,8 @@ $ procwhy nginx
 HEALTH  WARN
 
 WARN: [DELETED FILES]  [CONFIRMED]
-  Observation:    3 deleted file descriptor(s) held open (11.2 GB allocated on disk).
-  Evidence:       3 deleted file descriptors
+  Observation:    3 deleted file(s) held open (11.2 GB allocated on disk).
+  Evidence:       Deleted files held open: 3
                   Total disk space held: 11.2 GB
                   Largest deleted file: /var/log/nginx/access.log (8.7 GB)
   Interpretation: Filesystem space remains allocated and cannot be reclaimed
@@ -200,8 +200,8 @@ Every finding carries an explicit confidence level. These are ordinal, not proba
 ```text
 DIAGNOSTICS
   WARN: [DELETED FILES]  [CONFIRMED]
-    Observation:    5 deleted file descriptor(s) held open (4.2 GB allocated on disk).
-    Evidence:       5 deleted file descriptors | Total disk space held: 4.2 GB | Largest: /var/log/app.log (4.2 GB)
+    Observation:    5 deleted file(s) held open (4.2 GB allocated on disk).
+    Evidence:       Deleted files held open: 5 | Total disk space held: 4.2 GB | Largest: /var/log/app.log (4.2 GB)
     Interpretation: Filesystem space remains allocated and cannot be reclaimed until those descriptors close.
     Recommendation: Restart or signal the process to release deleted file handles and free disk space.
 
@@ -231,7 +231,9 @@ DIAGNOSTICS
 | **Disk Thrashing** | `[LIKELY]` | >20 MB/s I/O throughput delta over a 200ms window (charge bytes, not physical bandwidth) |
 | **Public Listener** | `[POSSIBLE]` | Socket bound to `0.0.0.0` or `[::]` — often intentional; operator judgment required |
 | **High TCP Connections** | `[POSSIBLE]` | >10 external TCP connections — normal for proxies and pooling services |
-| **Credential Masking** | — | Redacts API tokens, bearer keys, and database passwords from environment variable output |
+| **Near FD Limit** | `[CONFIRMED]` | Open descriptors at 80% or more of the process's own soft limit (Linux) |
+| **Limited Visibility** | `[CONFIRMED]` | The process's descriptors can't be read without elevated privileges, so files and sockets were not checked (Linux) |
+| **Credential Masking** | — | Masks API tokens, bearer keys, and passwords in environment variables and command lines. Best effort: a secret passed as a bare argument can't be recognised |
 
 ## Usage
 
@@ -300,9 +302,9 @@ Use `--json` to integrate `procwhy` into monitoring agents, alerting pipelines, 
       "category": "DELETED FILES",
       "severity": "warning",
       "confidence": "confirmed",
-      "observation": "5 deleted file descriptor(s) held open (4.2 GB allocated on disk).",
+      "observation": "5 deleted file(s) held open (4.2 GB allocated on disk).",
       "evidence": [
-        "5 deleted file descriptors",
+        "Deleted files held open: 5",
         "Total disk space held: 4.2 GB",
         "Largest deleted file: /var/log/app.log (4.2 GB)"
       ],

@@ -6,14 +6,14 @@ mod memory;
 use anyhow::{Context, Result};
 use clap::Parser;
 use colored::*;
-use finder::{TargetQuery, parse_target_query, resolve_pid};
+use finder::{TargetQuery, is_thread, parse_target_query, resolve_pid};
 use heuristics::{
-    Confidence, Health, ProcessSnapshot, Severity, analyze_snapshot, generate_summary,
+    Confidence, Health, ProcessSnapshot, Severity, analyze_snapshot, generate_summary, redact_cmd,
     redact_env_var,
 };
 use io::{
-    DiskIoRate, format_bytes, format_bytes_rate, get_disk_io, get_fd_count, get_process_io,
-    get_wchan,
+    DiskIoRate, format_bytes, format_bytes_rate, get_disk_io, get_fd_count, get_fd_limit,
+    get_process_io, get_wchan,
 };
 use memory::{MemoryContext, get_memory_context};
 use serde::Serialize;
@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use sysinfo::{Pid, System, Users};
+use sysinfo::{Pid, ProcessRefreshKind, System, UpdateKind, Users};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -283,7 +283,7 @@ fn main() -> Result<()> {
     sys.refresh_processes();
     sys.refresh_memory();
 
-    let target_pid = resolve_pid(&query, &sys)?;
+    let target_pid = resolve_pid(&query, &mut sys)?;
     let pid = Pid::from_u32(target_pid);
 
     // Initial snapshot for CPU & disk I/O delta
@@ -293,6 +293,16 @@ fn main() -> Result<()> {
     // Sample delta over 200ms window
     thread::sleep(Duration::from_millis(200));
     sys.refresh_processes();
+
+    // Not loaded by refresh_processes(). CPU is left out so the sample above stands.
+    sys.refresh_process_specifics(
+        pid,
+        ProcessRefreshKind::new()
+            .with_cmd(UpdateKind::Always)
+            .with_environ(UpdateKind::Always)
+            .with_cwd(UpdateKind::Always)
+            .with_user(UpdateKind::Always),
+    );
 
     let disk_t1 = get_disk_io(target_pid);
     let time_t1 = Instant::now();
@@ -304,7 +314,8 @@ fn main() -> Result<()> {
         .context("PID not found or terminated during inspection.")?;
 
     let cmd_vec = process.cmd().to_vec();
-    let cmd = cmd_vec.join(" ");
+    let cmd_redacted = redact_cmd(&cmd_vec);
+    let cmd = cmd_redacted.join(" ");
     let display_cmd = if cmd.is_empty() {
         process.name().to_string()
     } else {
@@ -318,7 +329,7 @@ fn main() -> Result<()> {
     let children: Vec<_> = sys
         .processes()
         .values()
-        .filter(|p| p.parent() == Some(pid))
+        .filter(|p| p.parent() == Some(pid) && !is_thread(p))
         .collect();
 
     let total_memory = sys.total_memory();
@@ -334,6 +345,7 @@ fn main() -> Result<()> {
         parent_pid: process.parent().map(|p| p.as_u32()),
         children_count: children.len(),
         fd_count,
+        fd_limit: get_fd_limit(target_pid),
         io: &io,
         disk_io_rate: disk_rate,
         wchan: wchan.as_deref(),
@@ -393,7 +405,7 @@ fn main() -> Result<()> {
             procwhy_version: VERSION,
             pid: target_pid,
             name: process.name().to_string(),
-            cmd: cmd_vec,
+            cmd: cmd_redacted,
             status: format!("{:?}", process.status()),
             health,
             summary,
@@ -598,6 +610,12 @@ fn main() -> Result<()> {
     writeln!(out, "{}", "SUMMARY".bold().blue())?;
     writeln!(out, "  {}", summary)?;
 
+    let empty_label = if io.fd_access_denied {
+        "Unknown (permission denied)"
+    } else {
+        "None"
+    };
+
     // --- NETWORK ---
     let net_title = if cli.all && io.network_connections.len() > 10 {
         format!("NETWORK (All {})", io.network_connections.len())
@@ -607,7 +625,7 @@ fn main() -> Result<()> {
     writeln!(out, "\n{}", net_title.bold().blue())?;
 
     if io.network_connections.is_empty() {
-        writeln!(out, "  {}", "None".dimmed())?;
+        writeln!(out, "  {}", empty_label.dimmed())?;
     } else {
         if !listeners.is_empty() {
             for lis in &listeners {
@@ -655,7 +673,7 @@ fn main() -> Result<()> {
     writeln!(out, "\n{}", sock_title.bold().blue())?;
 
     if io.unix_sockets.is_empty() {
-        writeln!(out, "  {}", "None".dimmed())?;
+        writeln!(out, "  {}", empty_label.dimmed())?;
     } else if cli.all {
         for sock in &io.unix_sockets {
             writeln!(out, "  → {}", sock.cyan())?;
@@ -684,7 +702,7 @@ fn main() -> Result<()> {
     writeln!(out, "\n{}", file_title.bold().blue())?;
 
     if io.open_files.is_empty() {
-        writeln!(out, "  {}", "None (or permission denied)".dimmed())?;
+        writeln!(out, "  {}", empty_label.dimmed())?;
     } else if cli.all {
         for file in &io.open_files {
             writeln!(out, "  {}", file)?;

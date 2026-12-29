@@ -36,3 +36,10 @@ This milestone introduced the killer feature: the heuristics engine.
 ## v1.1.0
 
 * Detects processes close to their cgroup memory limit, and cgroups with recorded OOM kills (Linux).
+
+## Unreleased
+
+* Shows and searches command lines, and includes environment variables in `--json`, with secrets masked.
+* Reports limited visibility instead of a healthy status when permissions block inspection (Linux).
+* Warns when a process is close to its own file descriptor limit (Linux).
+* No longer counts threads as processes, shared memory as deleted files, or one deleted file several times.

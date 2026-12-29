@@ -3,6 +3,8 @@ use serde::Serialize;
 use std::collections::HashSet;
 #[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeletedFile {
@@ -16,6 +18,17 @@ pub struct ProcessIo {
     pub deleted_files: Vec<DeletedFile>,
     pub unix_sockets: Vec<String>,
     pub network_connections: Vec<String>,
+    /// The OS refused access to the descriptor table, so the lists above are
+    /// empty because they are unknown, not because nothing is open.
+    pub fd_access_denied: bool,
+}
+
+/// True for unlinked paths that live in RAM (memfd, SysV and POSIX shared
+/// memory). They are created unlinked by design and hold no disk space.
+pub fn is_memory_backed(path: &str) -> bool {
+    ["/memfd:", "/SYSV", "/dev/shm/", "/dev/zero"]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -119,7 +132,12 @@ pub fn get_process_io(pid: u32) -> ProcessIo {
 
     // Scan process file descriptor links
     let fd_dir = format!("/proc/{}/fd", pid);
-    if let Ok(entries) = fs::read_dir(&fd_dir) {
+    let mut deleted_inodes = HashSet::new();
+    let entries = fs::read_dir(&fd_dir);
+    io.fd_access_denied = entries
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    if let Ok(entries) = entries {
         for entry in entries.flatten() {
             if let Ok(target) = fs::read_link(entry.path()) {
                 let target_str = target.to_string_lossy().to_string();
@@ -139,12 +157,19 @@ pub fn get_process_io(pid: u32) -> ProcessIo {
                     // Exclude internal /proc/[pid]/fd directory references
                     let proc_prefix = format!("/proc/{}", pid);
                     if !target_str.starts_with(&proc_prefix) || !target_str.ends_with("/fd") {
-                        if target_str.ends_with(" (deleted)") || target_str.contains(" (deleted)") {
-                            let size = fs::metadata(entry.path()).map(|m| m.len()).unwrap_or(0);
-                            io.deleted_files.push(DeletedFile {
-                                path: target_str.clone(),
-                                size_bytes: size,
-                            });
+                        if target_str.ends_with(" (deleted)") && !is_memory_backed(&target_str) {
+                            let meta = fs::metadata(entry.path()).ok();
+                            // Several descriptors can share one file: count its space once
+                            let is_new = meta
+                                .as_ref()
+                                .is_none_or(|m| deleted_inodes.insert((m.dev(), m.ino())));
+                            if is_new {
+                                io.deleted_files.push(DeletedFile {
+                                    path: target_str.clone(),
+                                    // st_blocks is in 512-byte units; len() overstates sparse files
+                                    size_bytes: meta.map_or(0, |m| m.blocks() * 512),
+                                });
+                            }
                         }
                         io.open_files.push(target_str);
                     }
@@ -531,6 +556,21 @@ pub fn parse_lsof_output(stdout: &str) -> ProcessIo {
     io
 }
 
+/// The soft `RLIMIT_NOFILE` of a process: the point where open() fails with EMFILE.
+#[cfg(target_os = "linux")]
+pub fn get_fd_limit(pid: u32) -> Option<u64> {
+    let limits = fs::read_to_string(format!("/proc/{}/limits", pid)).ok()?;
+    let line = limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max open files"))?;
+    line.split_whitespace().next()?.parse().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn get_fd_limit(_pid: u32) -> Option<u64> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 pub fn get_fd_count(pid: u32) -> usize {
     std::fs::read_dir(format!("/proc/{}/fd", pid))
@@ -811,5 +851,42 @@ n/etc/hosts
             1,
             "Duplicate open file entries must be deduplicated"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_live_deleted_file_is_counted_once_by_allocated_size() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("procwhy-deleted-{}", std::process::id()));
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(&[1; 64 * 1024]).unwrap();
+        file.sync_all().unwrap();
+        file.set_len(1 << 30).unwrap(); // sparse: 1 GB long, about 64 KB allocated
+        let _dup = file.try_clone().unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let io = get_process_io(std::process::id());
+        let found: Vec<_> = io
+            .deleted_files
+            .iter()
+            .filter(|d| d.path.starts_with(path.to_str().unwrap()))
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].size_bytes < 1 << 20, "{}", found[0].size_bytes);
+        assert!(!io.fd_access_denied);
+    }
+
+    #[test]
+    fn test_memory_backed_paths() {
+        assert!(is_memory_backed("/memfd:pulseaudio (deleted)"));
+        assert!(is_memory_backed("/dev/shm/x (deleted)"));
+        assert!(!is_memory_backed("/var/log/app.log (deleted)"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_live_fd_limit() {
+        assert!(get_fd_limit(std::process::id()).unwrap() > 0);
+        assert_eq!(get_fd_limit(99999999), None);
     }
 }

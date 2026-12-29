@@ -1,5 +1,6 @@
+use crate::heuristics::redact_cmd;
 use anyhow::{Result, bail};
-use sysinfo::{Pid, System};
+use sysinfo::{Pid, Process, ProcessRefreshKind, System, ThreadKind, UpdateKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetQuery {
@@ -39,7 +40,7 @@ pub fn parse_target_query(target_arg: Option<&str>, port_flag: Option<u16>) -> R
 }
 
 /// Resolves a TargetQuery to a single PID, with friendly error handling.
-pub fn resolve_pid(query: &TargetQuery, sys: &System) -> Result<u32> {
+pub fn resolve_pid(query: &TargetQuery, sys: &mut System) -> Result<u32> {
     match query {
         TargetQuery::Pid(pid) => {
             let sys_pid = Pid::from_u32(*pid);
@@ -59,25 +60,53 @@ pub fn resolve_pid(query: &TargetQuery, sys: &System) -> Result<u32> {
             }
         }
         TargetQuery::Port(port) => resolve_pid_by_port(*port, sys),
-        TargetQuery::Name(name) => resolve_pid_by_name(name, sys),
+        TargetQuery::Name(name) => {
+            // Names also match against command lines, which aren't loaded by default
+            sys.refresh_processes_specifics(
+                ProcessRefreshKind::new().with_cmd(UpdateKind::OnlyIfNotSet),
+            );
+            resolve_pid_by_name(name, sys)
+        }
     }
 }
 
+/// On Linux, sysinfo lists every thread of a process as an entry of its own.
+pub fn is_thread(process: &Process) -> bool {
+    process.thread_kind() == Some(ThreadKind::Userland)
+}
+
+/// This process and its ancestors. Their command lines contain the search term
+/// itself (`sudo procwhy node`, `sh -c "procwhy node"`).
+fn own_lineage(sys: &System) -> Vec<Pid> {
+    let mut lineage = Vec::new();
+    let mut next = Some(Pid::from_u32(std::process::id()));
+    while let Some(pid) = next.filter(|p| !lineage.contains(p)) {
+        lineage.push(pid);
+        next = sys.process(pid).and_then(|p| p.parent());
+    }
+    lineage
+}
+
 pub fn resolve_pid_by_name(name: &str, sys: &System) -> Result<u32> {
+    let lineage = own_lineage(sys);
     let search_lower = name.to_lowercase();
     let mut matches = Vec::new();
 
     for (pid, process) in sys.processes() {
+        if *pid == lineage[0] || is_thread(process) {
+            continue;
+        }
         let proc_name = process.name().to_lowercase();
         let cmd = process.cmd().join(" ").to_lowercase();
 
         let is_match = proc_name == search_lower
             || proc_name.starts_with(&search_lower)
-            || cmd.split_whitespace().any(|tok| {
-                tok == search_lower
-                    || tok.ends_with(&format!("/{}", search_lower))
-                    || tok.ends_with(&format!("\\{}", search_lower))
-            });
+            || !lineage.contains(pid)
+                && cmd.split_whitespace().any(|tok| {
+                    tok == search_lower
+                        || tok.ends_with(&format!("/{}", search_lower))
+                        || tok.ends_with(&format!("\\{}", search_lower))
+                });
 
         if is_match {
             matches.push((pid.as_u32(), process));
@@ -118,7 +147,7 @@ pub fn resolve_pid_by_name(name: &str, sys: &System) -> Result<u32> {
 
     let mut msg = format!("Multiple processes found matching '{}':\n", name);
     for (pid, proc) in sorted.iter().take(5) {
-        let cmd = proc.cmd().join(" ");
+        let cmd = redact_cmd(proc.cmd()).join(" ");
         let display_cmd = if cmd.is_empty() { proc.name() } else { &cmd };
         let mem_mb = proc.memory() as f64 / 1024.0 / 1024.0;
         msg.push_str(&format!(
@@ -369,5 +398,22 @@ mod tests {
     fn test_parse_target_query_large_pid_is_pid() {
         let q = parse_target_query(Some("65535"), None).unwrap();
         assert_eq!(q, TargetQuery::Pid(65535));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_threads_are_not_processes() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || rx.recv());
+
+        let mut sys = System::new();
+        sys.refresh_processes();
+        let own_pid = Pid::from_u32(std::process::id());
+        let threads = sys.processes().values().filter(|p| is_thread(p)).count();
+        assert!(threads > 0);
+        assert!(!is_thread(sys.process(own_pid).unwrap()));
+
+        drop(tx);
+        let _ = worker.join();
     }
 }

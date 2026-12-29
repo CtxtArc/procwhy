@@ -71,6 +71,8 @@ pub fn generate_summary(findings: &[Finding]) -> String {
             "DELETED FILES" => "holding open file handles to deleted files",
             "PUBLIC LISTENER" => "publicly exposed on a wildcard interface",
             "HIGH TCP CONNS" => "holding a high number of external connections",
+            "LIMITED VISIBILITY" => "only partly visible without elevated privileges",
+            "NEAR FD LIMIT" => "close to running out of file descriptors",
             "HIGH FD COUNT" => "maintaining a large number of open file descriptors",
             "ZOMBIE PROCESS" => "defunct and awaiting reaping by parent",
             "HIGH CHILD COUNT" => "spawning an unusually high number of children",
@@ -103,6 +105,7 @@ pub struct ProcessSnapshot<'a> {
     pub parent_pid: Option<u32>,
     pub children_count: usize,
     pub fd_count: usize,
+    pub fd_limit: Option<u64>,
     pub io: &'a ProcessIo,
     pub disk_io_rate: Option<DiskIoRate>,
     pub wchan: Option<&'a str>,
@@ -113,6 +116,7 @@ pub fn analyze_snapshot(snapshot: &ProcessSnapshot) -> Vec<Finding> {
     let mut findings = Vec::new();
 
     check_zombie_state(snapshot, &mut findings);
+    check_visibility(snapshot, &mut findings);
     check_wchan_and_state(snapshot, &mut findings);
     check_cgroup_memory(snapshot, &mut findings);
     check_memory_usage(snapshot, &mut findings);
@@ -200,12 +204,32 @@ fn check_child_processes(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>
     }
 }
 
-fn check_zombie_state(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
-    let is_zombie_status = matches!(snapshot.status, ProcessStatus::Zombie | ProcessStatus::Dead);
-    let is_defunct_name = snapshot.name.contains("<defunct>");
-    let is_defunct_cmd = snapshot.cmd.iter().any(|arg| arg.contains("<defunct>"));
+fn is_zombie(snapshot: &ProcessSnapshot) -> bool {
+    matches!(snapshot.status, ProcessStatus::Zombie | ProcessStatus::Dead)
+        || snapshot.name.contains("<defunct>")
+        // Only the whole command: `grep '<defunct>'` is not a zombie
+        || matches!(snapshot.cmd, [only] if only.ends_with("<defunct>"))
+}
 
-    if is_zombie_status || is_defunct_name || is_defunct_cmd {
+/// Without this, a process we can't inspect would be reported as healthy.
+fn check_visibility(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
+    // A zombie has no descriptors left to inspect
+    if !snapshot.io.fd_access_denied || is_zombie(snapshot) {
+        return;
+    }
+    findings.push(Finding {
+        category: "LIMITED VISIBILITY",
+        severity: Severity::Info,
+        confidence: Confidence::Confirmed,
+        observation: "Permission denied reading this process's file descriptors.".to_string(),
+        evidence: vec![format!("/proc/{}/fd: permission denied", snapshot.pid)],
+        interpretation: "Open files, sockets, listeners, deleted files, and descriptor usage were not checked. Their absence from this report does not mean there are none.".to_string(),
+        recommendation: "Run procwhy again with sudo for a full diagnosis.".to_string(),
+    });
+}
+
+fn check_zombie_state(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
+    if is_zombie(snapshot) {
         let parent_info = match snapshot.parent_pid {
             Some(ppid) => format!("parent PID {}", ppid),
             None => "unknown parent".to_string(),
@@ -477,7 +501,7 @@ fn check_deleted_open_files(snapshot: &ProcessSnapshot, findings: &mut Vec<Findi
 
     if deleted_items.is_empty() {
         for f in &snapshot.io.open_files {
-            if f.ends_with(" (deleted)") || f.contains(" (deleted)") {
+            if f.ends_with(" (deleted)") && !crate::io::is_memory_backed(f) {
                 deleted_items.push(crate::io::DeletedFile {
                     path: f.clone(),
                     size_bytes: 0,
@@ -494,20 +518,17 @@ fn check_deleted_open_files(snapshot: &ProcessSnapshot, findings: &mut Vec<Findi
 
         let obs_text = if total_bytes > 0 {
             format!(
-                "{} deleted file descriptor(s) held open ({} allocated on disk).",
+                "{} deleted file(s) held open ({} allocated on disk).",
                 count,
                 crate::io::format_bytes(total_bytes)
             )
         } else if count == 1 {
-            format!("1 deleted file descriptor held open ({}).", sample_path)
+            format!("1 deleted file held open ({}).", sample_path)
         } else {
-            format!(
-                "{} deleted file descriptors held open (e.g. {}).",
-                count, sample_path
-            )
+            format!("{} deleted files held open (e.g. {}).", count, sample_path)
         };
 
-        let mut evidence = vec![format!("{} deleted file descriptors", count)];
+        let mut evidence = vec![format!("Deleted files held open: {}", count)];
         if total_bytes > 0 {
             evidence.push(format!(
                 "Total disk space held: {}",
@@ -572,6 +593,9 @@ fn check_privileged_ports(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding
     }
 }
 
+/// Share of the descriptor limit in use that is worth a warning.
+const FD_LIMIT_WARN_RATIO: f64 = 0.8;
+
 fn check_high_fd_count(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
     let total_fds = if snapshot.fd_count > 0 {
         snapshot.fd_count
@@ -580,6 +604,32 @@ fn check_high_fd_count(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) 
             + snapshot.io.unix_sockets.len()
             + snapshot.io.network_connections.len()
     };
+
+    // Only a measured count is comparable to the limit
+    if let Some(limit) = snapshot.fd_limit.filter(|&l| l > 0)
+        && snapshot.fd_count as f64 / limit as f64 >= FD_LIMIT_WARN_RATIO
+    {
+        findings.push(Finding {
+            category: "NEAR FD LIMIT",
+            severity: Severity::Warning,
+            confidence: Confidence::Confirmed,
+            observation: format!(
+                "Process has {} of {} allowed file descriptors open ({:.0}%).",
+                snapshot.fd_count,
+                limit,
+                snapshot.fd_count as f64 / limit as f64 * 100.0
+            ),
+            evidence: vec![
+                format!("Total open FDs: {}", snapshot.fd_count),
+                format!("Soft limit (RLIMIT_NOFILE): {}", limit),
+                format!("Open files: {}", snapshot.io.open_files.len()),
+                format!("Sockets: {}", snapshot.io.unix_sockets.len() + snapshot.io.network_connections.len()),
+            ],
+            interpretation: "At the limit, opening files and accepting connections fails with EMFILE (\"Too many open files\"). This can be a descriptor leak or a limit that is too low for the workload.".to_string(),
+            recommendation: "Check whether the count keeps growing. If it does, look for a leak. If it is stable, raise the limit (LimitNOFILE= in systemd, or ulimit -n).".to_string(),
+        });
+        return;
+    }
 
     // 256 is well above a healthy daemon baseline (stdio + epoll + sockets)
     // but below the common default ulimit of 1024, giving a useful early warning.
@@ -661,6 +711,92 @@ pub fn redact_env_var(env_str: &str) -> String {
     env_str.to_string()
 }
 
+/// Masks secrets in a command line: `--password=x`, `--token x`, `KEY=x`,
+/// `Bearer x`, credentials in URLs, and well-known token formats.
+/// Best effort: a secret passed as a bare argument can't be recognised.
+pub fn redact_cmd(args: &[String]) -> Vec<String> {
+    let mut redact_next = false;
+    args.iter()
+        .map(|arg| {
+            // Shell scripts (`sh -c "..."`) hold several words in one argument
+            arg.split(' ')
+                .map(|word| redact_word(word, &mut redact_next))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+fn redact_word(word: &str, redact_next: &mut bool) -> String {
+    const MASK: &str = "***";
+    if word.is_empty() {
+        return String::new();
+    }
+    let follows_secret_flag = std::mem::take(redact_next);
+
+    if matches!(word.to_lowercase().as_str(), "bearer" | "basic") {
+        *redact_next = true;
+        return word.to_string();
+    }
+    if follows_secret_flag && !word.starts_with('-') {
+        return MASK.to_string();
+    }
+    if let Some(redacted) = redact_url_credentials(word) {
+        return redacted;
+    }
+    if let Some((key, _)) = word.split_once('=') {
+        return if is_secret_name(key) {
+            format!("{}={}", key, MASK)
+        } else {
+            word.to_string()
+        };
+    }
+    if word.starts_with('-') && is_secret_name(word) {
+        *redact_next = true;
+        return word.to_string();
+    }
+    for prefix in ["sk-", "ghp_", "github_pat_", "xoxb-"] {
+        if word.len() > prefix.len() + 8 && word.starts_with(prefix) {
+            return format!("{}{}", prefix, MASK);
+        }
+    }
+    word.to_string()
+}
+
+/// Compares whole words, so `--author` and `--keyboard` don't count as secrets.
+fn is_secret_name(name: &str) -> bool {
+    const SECRET_WORDS: [&str; 12] = [
+        "password",
+        "passwd",
+        "passphrase",
+        "pass",
+        "secret",
+        "token",
+        "key",
+        "apikey",
+        "auth",
+        "credential",
+        "credentials",
+        "pwd",
+    ];
+    name.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| SECRET_WORDS.contains(&part))
+}
+
+/// `scheme://user:pass@host` -> `scheme://user:***@host`
+fn redact_url_credentials(word: &str) -> Option<String> {
+    let start = word.find("://")? + 3;
+    let at = start + word[start..].rfind('@')?;
+    let userinfo = &word[start..at];
+    match userinfo.find(':') {
+        Some(colon) => Some(format!("{}:***{}", &word[..start + colon], &word[at..])),
+        // `https://TOKEN@host`, but not `https://host/@user`
+        None if !userinfo.contains('/') => Some(format!("{}***{}", &word[..start], &word[at..])),
+        None => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,6 +814,7 @@ mod tests {
             parent_pid: Some(1),
             children_count: 0,
             fd_count: 0,
+            fd_limit: None,
             io,
             disk_io_rate: None,
             wchan: None,
@@ -764,6 +901,7 @@ mod tests {
                 "TCP 0.0.0.0:8080 (LISTEN)".to_string(),
                 "TCP 127.0.0.1:3000 (LISTEN)".to_string(),
             ],
+            ..Default::default()
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
@@ -787,6 +925,7 @@ mod tests {
             deleted_files: vec![],
             unix_sockets: vec![],
             network_connections: conns,
+            ..Default::default()
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
@@ -818,6 +957,7 @@ mod tests {
             }],
             unix_sockets: vec![],
             network_connections: vec![],
+            ..Default::default()
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
@@ -843,6 +983,7 @@ mod tests {
             deleted_files: vec![],
             unix_sockets: vec![],
             network_connections: vec!["TCP 127.0.0.1:80 (LISTEN)".to_string()],
+            ..Default::default()
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
@@ -858,6 +999,7 @@ mod tests {
             deleted_files: vec![],
             unix_sockets: vec![],
             network_connections: vec!["TCP 0.0.0.0:0 (LISTEN)".to_string()],
+            ..Default::default()
         };
         let snapshot = dummy_snapshot(&io);
         let findings = analyze_snapshot(&snapshot);
@@ -1852,5 +1994,112 @@ mod tests {
         assert!(evidence(Some(&cgroup_context(0, None, 0))).contains("Cgroup memory limit: none"));
         assert!(evidence(Some(&MemoryContext::default())).contains("Cgroup memory limit: unknown"));
         assert!(evidence(None).contains("could not be measured"));
+    }
+
+    // ── Command line redaction ────────────────────────────────────────────
+
+    fn redact_line(args: &[&str]) -> String {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        redact_cmd(&args).join(" ")
+    }
+
+    #[test]
+    fn test_redact_cmd_masks_secrets() {
+        for (args, expected) in [
+            (vec!["app", "--password=hunter2"], "app --password=***"),
+            (
+                vec!["app", "--api-key", "abc", "run"],
+                "app --api-key *** run",
+            ),
+            (
+                vec!["sh", "-c", "DB_PASSWORD=x ./run --token abc"],
+                "sh -c DB_PASSWORD=*** ./run --token ***",
+            ),
+            (
+                vec!["psql", "postgres://u:p@db/x?ssl=1"],
+                "psql postgres://u:***@db/x?ssl=1",
+            ),
+            (
+                vec!["git", "clone", "https://tok@github.com/a"],
+                "git clone https://***@github.com/a",
+            ),
+            (
+                vec!["curl", "-H", "Authorization: Bearer abc.def"],
+                "curl -H Authorization: Bearer ***",
+            ),
+            (vec!["x", "ghp_0123456789abcdef"], "x ghp_***"),
+        ] {
+            assert_eq!(redact_line(&args), expected);
+        }
+    }
+
+    #[test]
+    fn test_redact_cmd_leaves_ordinary_arguments_alone() {
+        for args in [
+            vec!["node", "/srv/api/server.js", "--port", "8080"],
+            vec!["git", "log", "--author", "sam", "--keyboard=us"],
+            vec!["open", "https://example.com/@user"],
+            vec!["app", "--token", "--verbose"],
+        ] {
+            assert_eq!(redact_line(&args), args.join(" "));
+        }
+    }
+
+    // ── Visibility and descriptor limits ──────────────────────────────────
+
+    #[test]
+    fn test_unreadable_descriptors_are_not_reported_as_healthy() {
+        let io = ProcessIo {
+            fd_access_denied: true,
+            ..Default::default()
+        };
+        let mut snapshot = dummy_snapshot(&io);
+        let findings = analyze_snapshot(&snapshot);
+        assert_eq!(findings[0].category, "LIMITED VISIBILITY");
+        assert_eq!(Health::from_findings(&findings), Health::Info);
+
+        snapshot.status = ProcessStatus::Zombie;
+        let findings = analyze_snapshot(&snapshot);
+        assert!(!findings.iter().any(|f| f.category == "LIMITED VISIBILITY"));
+    }
+
+    #[test]
+    fn test_searching_for_defunct_is_not_a_zombie() {
+        let io = ProcessIo::default();
+        let cmd = vec!["grep".to_string(), "<defunct>".to_string()];
+        let mut snapshot = dummy_snapshot(&io);
+        snapshot.cmd = &cmd;
+        assert!(analyze_snapshot(&snapshot).is_empty());
+    }
+
+    #[test]
+    fn test_fd_limit_boundary_and_precedence() {
+        let io = ProcessIo::default();
+        let mut snapshot = dummy_snapshot(&io);
+        for (count, limit, expected) in [
+            (79, 100, None),
+            (80, 100, Some("NEAR FD LIMIT")),
+            (900, 1024, Some("NEAR FD LIMIT")), // replaces HIGH FD COUNT
+            (900, 65536, Some("HIGH FD COUNT")),
+        ] {
+            snapshot.fd_count = count;
+            snapshot.fd_limit = Some(limit);
+            let findings = analyze_snapshot(&snapshot);
+            assert!(findings.len() <= 1);
+            assert_eq!(
+                findings.first().map(|f| f.category),
+                expected,
+                "{count}/{limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_memfd_is_not_a_deleted_file() {
+        let io = ProcessIo {
+            open_files: vec!["/memfd:demo (deleted)".to_string()],
+            ..Default::default()
+        };
+        assert!(analyze_snapshot(&dummy_snapshot(&io)).is_empty());
     }
 }
