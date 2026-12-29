@@ -1,13 +1,15 @@
 mod finder;
 mod heuristics;
 mod io;
+mod memory;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use colored::*;
 use finder::{parse_target_query, resolve_pid, TargetQuery};
 use heuristics::{analyze_snapshot, generate_summary, redact_env_var, Confidence, Health, ProcessSnapshot, Severity};
-use io::{format_bytes_rate, get_disk_io, get_fd_count, get_process_io, get_wchan, DiskIoRate};
+use io::{format_bytes, format_bytes_rate, get_disk_io, get_fd_count, get_process_io, get_wchan, DiskIoRate};
+use memory::{get_memory_context, MemoryContext};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -90,6 +92,7 @@ pub struct JsonResources {
     pub total_system_memory_bytes: u64,
     pub disk_io_rate: Option<DiskIoRate>,
     pub wchan: Option<String>,
+    pub memory_context: Option<MemoryContext>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -233,6 +236,7 @@ fn run_benchmark() -> Result<()> {
         sys.refresh_processes();
         let _io = get_process_io(self_pid);
         let _w = get_wchan(self_pid);
+        let _m = get_memory_context(self_pid);
         warm_samples.push(t.elapsed());
     }
 
@@ -291,6 +295,7 @@ fn main() -> Result<()> {
 
     let io = get_process_io(target_pid);
     let wchan = get_wchan(target_pid);
+    let memory_context = get_memory_context(target_pid);
 
     let children: Vec<_> = sys
         .processes()
@@ -314,6 +319,7 @@ fn main() -> Result<()> {
         io: &io,
         disk_io_rate: disk_rate,
         wchan: wchan.as_deref(),
+        memory_context: memory_context.as_ref(),
     };
     let findings = analyze_snapshot(&snapshot);
     let health = Health::from_findings(&findings);
@@ -390,6 +396,7 @@ fn main() -> Result<()> {
                 total_system_memory_bytes: total_memory,
                 disk_io_rate: disk_rate,
                 wchan,
+                memory_context,
             },
             network: JsonNetwork {
                 total_connections: io.network_connections.len(),
@@ -482,6 +489,21 @@ fn main() -> Result<()> {
         )?;
     } else {
         writeln!(out, "  Memory     {:.1} MB", memory_mb)?;
+    }
+
+    if let Some(ctx) = &memory_context {
+        if let Some(limit) = ctx.cgroup.as_ref().and_then(|c| c.limit.as_ref()) {
+            writeln!(
+                out,
+                "  Cgroup     {} of {} limit ({:.1}%)",
+                format_bytes(limit.working_set_bytes),
+                format_bytes(limit.limit_bytes),
+                limit.working_set_percent()
+            )?;
+        }
+        if let Some(swap) = ctx.swap_bytes.filter(|&s| s > 0) {
+            writeln!(out, "  Swap       {}", format_bytes(swap))?;
+        }
     }
 
     if let Some(rate) = disk_rate {
@@ -829,6 +851,7 @@ mod tests {
                 total_system_memory_bytes: 4194304000,
                 disk_io_rate: None,
                 wchan: None,
+                memory_context: None,
             },
             network: JsonNetwork {
                 total_connections: 1,

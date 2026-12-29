@@ -1,4 +1,5 @@
-use crate::io::{DiskIoRate, ProcessIo};
+use crate::io::{DiskIoRate, ProcessIo, format_bytes};
+use crate::memory::MemoryContext;
 use serde::Serialize;
 use sysinfo::ProcessStatus;
 
@@ -61,8 +62,10 @@ pub fn generate_summary(findings: &[Finding]) -> String {
     for f in findings {
         let label = match f.category {
             "D-STATE HANG" => "stuck in uninterruptible kernel sleep (D-state)",
-            "HIGH MEMORY PRESSURE" => "consuming a large portion of host RAM (verify cgroup limits and swap)",
+            "HIGH MEMORY PRESSURE" => "consuming a large portion of host RAM",
             "HIGH RAM" => "consuming significant system RAM",
+            "NEAR CGROUP LIMIT" => "running close to its cgroup memory limit",
+            "CGROUP OOM KILLS" => "in a cgroup with recorded OOM kills",
             "CPU PEGGING" => "consuming unusually high CPU",
             "HIGH DISK I/O" => "generating heavy disk throughput",
             "DELETED FILES" => "holding open file handles to deleted files",
@@ -104,6 +107,7 @@ pub struct ProcessSnapshot<'a> {
     pub io: &'a ProcessIo,
     pub disk_io_rate: Option<DiskIoRate>,
     pub wchan: Option<&'a str>,
+    pub memory_context: Option<&'a MemoryContext>,
 }
 
 
@@ -112,6 +116,7 @@ pub fn analyze_snapshot(snapshot: &ProcessSnapshot) -> Vec<Finding> {
 
     check_zombie_state(snapshot, &mut findings);
     check_wchan_and_state(snapshot, &mut findings);
+    check_cgroup_memory(snapshot, &mut findings);
     check_memory_usage(snapshot, &mut findings);
     check_cpu_usage(snapshot, &mut findings);
     check_disk_io_rate(snapshot, &mut findings);
@@ -226,6 +231,99 @@ fn check_zombie_state(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
     }
 }
 
+/// Working set at or above this share of the cgroup limit is worth a warning.
+const CGROUP_LIMIT_WARN_PERCENT: f64 = 90.0;
+
+fn check_cgroup_memory(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
+    let Some(ctx) = snapshot.memory_context else {
+        return;
+    };
+    let Some(cgroup) = &ctx.cgroup else {
+        return;
+    };
+
+    if let Some(limit) = &cgroup.limit
+        && limit.working_set_percent() >= CGROUP_LIMIT_WARN_PERCENT
+    {
+        let mut evidence = vec![
+            format!("Limit: {} (set on {})", format_bytes(limit.limit_bytes), limit.path),
+            format!("Working set: {}", format_bytes(limit.working_set_bytes)),
+            format!("Total usage including page cache: {}", format_bytes(limit.usage_bytes)),
+            format!("This process (RSS): {}", format_bytes(snapshot.memory_bytes)),
+        ];
+        evidence.extend(oom_evidence(ctx));
+
+        findings.push(Finding {
+            category: "NEAR CGROUP LIMIT",
+            severity: Severity::Warning,
+            confidence: Confidence::Likely,
+            observation: format!(
+                "Cgroup working set is {} of its {} limit ({:.1}%).",
+                format_bytes(limit.working_set_bytes),
+                format_bytes(limit.limit_bytes),
+                limit.working_set_percent()
+            ),
+            evidence,
+            interpretation: "If the cgroup reaches its limit and the kernel cannot reclaim enough memory, it will OOM-kill a process in the cgroup, even if the host has free RAM. Usage is shared by every process in the cgroup, so this process may not be the main consumer.".to_string(),
+            recommendation: "Compare this process's RSS with the cgroup total to find the main consumer, then reduce its memory use or raise the limit.".to_string(),
+        });
+    }
+
+    if let Some(kills) = cgroup.oom_kills.filter(|&k| k > 0) {
+        findings.push(Finding {
+            category: "CGROUP OOM KILLS",
+            severity: Severity::Warning,
+            confidence: Confidence::Confirmed,
+            observation: format!(
+                "The OOM killer has killed {} process(es) in this process's cgroup.",
+                kills
+            ),
+            evidence: vec![
+                format!("Cgroup: {}", cgroup.path),
+                format!("oom_kill counter: {}", kills),
+            ],
+            interpretation: "The counter is cumulative since the cgroup was created. It does not show when the kills happened, which processes were killed, or whether the cgroup limit or host-wide memory exhaustion caused them.".to_string(),
+            recommendation: "Check the kernel log for the victims and times (e.g. `journalctl -k -g 'killed process'`).".to_string(),
+        });
+    }
+}
+
+/// Swap and OOM score evidence, for whichever values the OS reported.
+fn oom_evidence(ctx: &MemoryContext) -> Vec<String> {
+    let mut evidence = Vec::new();
+    if let Some(swap) = ctx.swap_bytes {
+        evidence.push(format!("Process swap: {}", format_bytes(swap)));
+    }
+    if let Some(score) = ctx.oom_score {
+        evidence.push(match ctx.oom_score_adj {
+            Some(-1000) => format!("OOM score: {} (adj -1000, exempt from OOM killer)", score),
+            Some(adj) => format!("OOM score: {} (adj {})", score, adj),
+            None => format!("OOM score: {}", score),
+        });
+    }
+    evidence
+}
+
+/// Everything measured that bears on whether high RSS is an OOM risk.
+fn memory_context_evidence(ctx: Option<&MemoryContext>) -> Vec<String> {
+    let Some(ctx) = ctx else {
+        return vec!["Note: cgroup limits and swap could not be measured.".to_string()];
+    };
+    let mut evidence = vec![match &ctx.cgroup {
+        None => "Cgroup memory limit: unknown".to_string(),
+        Some(cgroup) => match &cgroup.limit {
+            None => "Cgroup memory limit: none".to_string(),
+            Some(limit) => format!(
+                "Cgroup memory limit: {} ({:.1}% used)",
+                format_bytes(limit.limit_bytes),
+                limit.working_set_percent()
+            ),
+        },
+    }];
+    evidence.extend(oom_evidence(ctx));
+    evidence
+}
+
 fn check_memory_usage(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
     if snapshot.total_system_memory_bytes == 0 {
         return;
@@ -245,14 +343,16 @@ fn check_memory_usage(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
                 "Resident memory is {:.1} MB ({:.1}% of {:.1} GB host RAM).",
                 mem_mb, mem_pct, total_gb
             ),
-            evidence: vec![
+            evidence: [
                 format!("Resident memory (RSS): {:.1} MB", mem_mb),
                 format!("Host RAM share: {:.1}%", mem_pct),
                 format!("Total host RAM: {:.1} GB", total_gb),
-                "Note: cgroup limits, swap, and overcommit are not accounted for here.".to_string(),
-            ],
-            interpretation: "RSS accounts for at least half of visible host RAM. Whether this causes an OOM event depends on swap availability, cgroup memory limits, kernel overcommit policy, and page-cache reclaim — none of which are measured here.".to_string(),
-            recommendation: "Verify memory growth trend, check cgroup memory limits (memory.max), and inspect swap usage before concluding the process is at OOM risk.".to_string(),
+            ]
+            .into_iter()
+            .chain(memory_context_evidence(snapshot.memory_context))
+            .collect(),
+            interpretation: "RSS accounts for at least half of visible host RAM. Whether this causes an OOM event depends on free swap, cgroup memory limits, kernel overcommit policy, and page-cache reclaim. RSS alone does not establish it.".to_string(),
+            recommendation: "Check whether memory is still growing, and how much RAM and swap the host has free, before concluding the process is at OOM risk.".to_string(),
         });
     } else if mem_pct >= 20.0 {
         findings.push(Finding {
@@ -263,12 +363,15 @@ fn check_memory_usage(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
                 "Process consumes {:.1} MB ({:.1}% of {:.1} GB host RAM).",
                 mem_mb, mem_pct, total_gb
             ),
-            evidence: vec![
+            evidence: [
                 format!("Resident memory (RSS): {:.1} MB", mem_mb),
                 format!("Host RAM share: {:.1}%", mem_pct),
-            ],
+            ]
+            .into_iter()
+            .chain(memory_context_evidence(snapshot.memory_context))
+            .collect(),
             interpretation: "Substantial RSS relative to visible host RAM. Actual system pressure depends on other processes, page cache, swap, and cgroup limits.".to_string(),
-            recommendation: "Monitor for growth over time or check cgroup memory limits if running in a container.".to_string(),
+            recommendation: "Monitor for growth over time.".to_string(),
         });
     }
 }
@@ -541,6 +644,7 @@ pub fn redact_env_var(env_str: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::{CgroupLimit, CgroupMemory};
 
     fn dummy_snapshot<'a>(io: &'a ProcessIo) -> ProcessSnapshot<'a> {
         ProcessSnapshot {
@@ -557,6 +661,7 @@ mod tests {
             io,
             disk_io_rate: None,
             wchan: None,
+            memory_context: None,
         }
     }
 
@@ -1469,5 +1574,88 @@ mod tests {
             recommendation: String::new(),
         }];
         assert_eq!(Health::from_findings(&findings), Health::Info);
+    }
+
+    // ── Cgroup memory ─────────────────────────────────────────────────────
+
+    fn cgroup_context(working_set: u64, limit: Option<u64>, oom_kills: u64) -> MemoryContext {
+        MemoryContext {
+            swap_bytes: Some(2048),
+            oom_score: Some(700),
+            oom_score_adj: Some(0),
+            cgroup: Some(CgroupMemory {
+                path: "/app".to_string(),
+                limit: limit.map(|limit_bytes| CgroupLimit {
+                    path: "/app".to_string(),
+                    limit_bytes,
+                    usage_bytes: working_set,
+                    working_set_bytes: working_set,
+                }),
+                oom_kills: Some(oom_kills),
+            }),
+        }
+    }
+
+    #[test]
+    fn test_near_cgroup_limit_fires_when_host_ram_share_is_tiny() {
+        const MB: u64 = 1024 * 1024;
+        let io = ProcessIo::default();
+        let ctx = cgroup_context(480 * MB, Some(512 * MB), 0);
+        let mut snapshot = dummy_snapshot(&io);
+        snapshot.memory_bytes = 480 * MB;
+        snapshot.total_system_memory_bytes = 64 * 1024 * MB;
+        snapshot.memory_context = Some(&ctx);
+
+        let findings = analyze_snapshot(&snapshot);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].category, "NEAR CGROUP LIMIT");
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert_eq!(findings[0].confidence, Confidence::Likely);
+        assert!(findings[0].observation.contains("93.8%"));
+        assert!(findings[0].evidence.contains(&"OOM score: 700 (adj 0)".to_string()));
+    }
+
+    #[test]
+    fn test_cgroup_limit_boundary() {
+        let io = ProcessIo::default();
+        for (working_set, fires) in [(899, false), (900, true)] {
+            let ctx = cgroup_context(working_set, Some(1000), 0);
+            let mut snapshot = dummy_snapshot(&io);
+            snapshot.memory_context = Some(&ctx);
+            assert_eq!(!analyze_snapshot(&snapshot).is_empty(), fires, "{working_set}/1000");
+        }
+    }
+
+    #[test]
+    fn test_cgroup_oom_kills_fire_without_a_limit() {
+        let io = ProcessIo::default();
+        let ctx = cgroup_context(0, None, 3);
+        let mut snapshot = dummy_snapshot(&io);
+        snapshot.memory_context = Some(&ctx);
+        let findings = analyze_snapshot(&snapshot);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].category, "CGROUP OOM KILLS");
+        assert_eq!(findings[0].confidence, Confidence::Confirmed);
+        assert_eq!(
+            generate_summary(&findings),
+            "Process is in a cgroup with recorded OOM kills."
+        );
+    }
+
+    #[test]
+    fn test_high_memory_evidence_separates_unlimited_from_unknown() {
+        let evidence = |ctx: Option<&MemoryContext>| {
+            let io = ProcessIo::default();
+            let mut snapshot = dummy_snapshot(&io);
+            snapshot.total_system_memory_bytes = 1000;
+            snapshot.memory_bytes = 600;
+            snapshot.memory_context = ctx;
+            analyze_snapshot(&snapshot)[0].evidence.join(" | ")
+        };
+        assert!(evidence(Some(&cgroup_context(0, None, 0))).contains("Cgroup memory limit: none"));
+        assert!(
+            evidence(Some(&MemoryContext::default())).contains("Cgroup memory limit: unknown")
+        );
+        assert!(evidence(None).contains("could not be measured"));
     }
 }
