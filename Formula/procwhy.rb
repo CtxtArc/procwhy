@@ -1,20 +1,26 @@
 class Procwhy < Formula
   desc "Diagnostic snapshot tool for interrogating processes and explaining their footprint"
   homepage "https://github.com/CtxtArc/procwhy"
-  version "1.0.0"
+  version "1.1.0"
   license "MIT"
 
-  # v1.0.0 has no macOS binaries. When a release publishes them, add an
-  # on_macos block with the *-apple-darwin.tar.gz assets and remove this line.
-  depends_on :linux
+  on_macos do
+    if Hardware::CPU.arm?
+      url "https://github.com/CtxtArc/procwhy/releases/download/v#{version}/procwhy-aarch64-apple-darwin.tar.gz"
+      sha256 "70e0cabad296d48df8ef99a23ef3416fa6b64828ebecb359172964aa2f58fba3"
+    else
+      url "https://github.com/CtxtArc/procwhy/releases/download/v#{version}/procwhy-x86_64-apple-darwin.tar.gz"
+      sha256 "242bbc8ab39410ad5ac2c6846842751ecde68a572bacb02698efa9a95e39c58d"
+    end
+  end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/CtxtArc/procwhy/releases/download/v#{version}/procwhy-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "7b7db090e980f68af51aea9f100ccae680509a14407040e692d32d0f96fce5e6"
+      sha256 "7d1a9c91d2b0786b659756aefb3f4356c2d7cc7ceec6ff215d7574a92b4bc561"
     else
       url "https://github.com/CtxtArc/procwhy/releases/download/v#{version}/procwhy-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "5ccd8e58c4cc4dea92d2af8e48c0518a55e1c8df6e062d9a57aa9d8c9f7cd7eb"
+      sha256 "aa8fe49e7bb054357870eda15d2439ed1832fe19eeb3b657c4be64fca99b6200"
     end
   end
 
