@@ -1,3 +1,4 @@
+mod cpu;
 mod finder;
 mod heuristics;
 mod io;
@@ -7,6 +8,7 @@ mod origin;
 use anyhow::{Context, Result};
 use clap::Parser;
 use colored::*;
+use cpu::{CpuContext, compare_quotas, get_cpu_quotas, get_pressure};
 use finder::{TargetQuery, is_thread, parse_target_query, resolve_pid};
 use heuristics::{
     Confidence, Health, ProcessSnapshot, Severity, analyze_snapshot, display_cmd_line,
@@ -109,6 +111,7 @@ pub struct JsonResources {
     pub disk_io_rate: Option<DiskIoRate>,
     pub wchan: Option<String>,
     pub memory_context: Option<MemoryContext>,
+    pub cpu_context: Option<CpuContext>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -296,6 +299,7 @@ fn main() -> Result<()> {
     let pid = Pid::from_u32(target_pid);
 
     // Initial snapshot for CPU & disk I/O delta
+    let quotas_t0 = get_cpu_quotas(target_pid);
     let disk_t0 = get_disk_io(target_pid);
     let time_t0 = Instant::now();
 
@@ -313,6 +317,10 @@ fn main() -> Result<()> {
             .with_user(UpdateKind::Always),
     );
 
+    let cpu_context = CpuContext {
+        limit: compare_quotas(&quotas_t0, &get_cpu_quotas(target_pid)),
+        pressure: get_pressure(target_pid),
+    };
     let disk_t1 = get_disk_io(target_pid);
     let time_t1 = Instant::now();
     let delta_secs = time_t1.duration_since(time_t0).as_secs_f64();
@@ -361,6 +369,7 @@ fn main() -> Result<()> {
         wchan: wchan.as_deref(),
         memory_context: memory_context.as_ref(),
         origin: origin.as_ref(),
+        cpu_context: Some(&cpu_context),
     };
     let findings = analyze_snapshot(&snapshot);
     let health = Health::from_findings(&findings);
@@ -439,6 +448,7 @@ fn main() -> Result<()> {
                 disk_io_rate: disk_rate,
                 wchan,
                 memory_context,
+                cpu_context: Some(cpu_context),
             },
             network: JsonNetwork {
                 total_connections: io.network_connections.len(),
@@ -544,6 +554,25 @@ fn main() -> Result<()> {
     // --- RESOURCES ---
     writeln!(out, "\n{}", "RESOURCES".bold().blue())?;
     writeln!(out, "  CPU        {:.1}%", process.cpu_usage())?;
+    if let Some(limit) = &cpu_context.limit {
+        write!(out, "  CPU Limit  {:.2} cores", limit.cores)?;
+        if limit.sampled_throttled > 0 {
+            write!(out, " {}", "(throttled)".yellow())?;
+        }
+        writeln!(out)?;
+    }
+    if let Some(p) = cpu_context.pressure
+        && p.cpu.max(p.memory).max(p.io) >= 1.0
+    {
+        writeln!(
+            out,
+            "  Stalled    CPU {:.0}%, memory {:.0}%, disk {:.0}% {}",
+            p.cpu,
+            p.memory,
+            p.io,
+            "(cgroup, last 10s)".dimmed()
+        )?;
+    }
 
     let memory_mb = process.memory() as f64 / 1024.0 / 1024.0;
     if total_memory > 0 {
@@ -950,6 +979,7 @@ mod tests {
                 disk_io_rate: None,
                 wchan: None,
                 memory_context: None,
+                cpu_context: None,
             },
             network: JsonNetwork {
                 total_connections: 1,

@@ -1,3 +1,4 @@
+use crate::cpu::CpuContext;
 use crate::io::{DiskIoRate, ProcessIo, format_bytes};
 use crate::memory::MemoryContext;
 use crate::origin::Origin;
@@ -67,6 +68,10 @@ pub fn generate_summary(findings: &[Finding]) -> String {
             "HIGH RAM" => "consuming significant system RAM",
             "NEAR CGROUP LIMIT" => "running close to its cgroup memory limit",
             "CGROUP OOM KILLS" => "in a cgroup with recorded OOM kills",
+            "CPU THROTTLED" => "held back by its cgroup CPU limit",
+            "CPU STALLS" => "in a cgroup that is waiting for CPU time",
+            "MEMORY STALLS" => "in a cgroup that is stalling on memory",
+            "DISK STALLS" => "in a cgroup that is stalling on disk I/O",
             "CPU PEGGING" => "consuming unusually high CPU",
             "HIGH DISK I/O" => "generating heavy disk throughput",
             "DELETED FILES" => "holding open file handles to deleted files",
@@ -114,6 +119,7 @@ pub struct ProcessSnapshot<'a> {
     pub wchan: Option<&'a str>,
     pub memory_context: Option<&'a MemoryContext>,
     pub origin: Option<&'a Origin>,
+    pub cpu_context: Option<&'a CpuContext>,
 }
 
 pub fn analyze_snapshot(snapshot: &ProcessSnapshot) -> Vec<Finding> {
@@ -125,6 +131,8 @@ pub fn analyze_snapshot(snapshot: &ProcessSnapshot) -> Vec<Finding> {
     check_cgroup_memory(snapshot, &mut findings);
     check_memory_usage(snapshot, &mut findings);
     check_cpu_usage(snapshot, &mut findings);
+    check_cpu_throttling(snapshot, &mut findings);
+    check_pressure(snapshot, &mut findings);
     check_disk_io_rate(snapshot, &mut findings);
     check_wildcard_binds(snapshot, &mut findings);
     check_external_tcp_connections(snapshot, &mut findings);
@@ -440,6 +448,86 @@ fn check_cpu_usage(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
             ],
             interpretation: "Sustained high CPU utilization observed during the sampling window. The process was actively scheduled rather than waiting on I/O or a lock. Root cause — busy-loop, heavy computation, or a spinning lock — cannot be determined from scheduler metrics alone.".to_string(),
             recommendation: "Capture a stack profile (e.g. `perf top -p <pid>` or `pstack <pid>`) to identify the hot code path before drawing conclusions.".to_string(),
+        });
+    }
+}
+
+fn check_cpu_throttling(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
+    let Some(limit) = snapshot.cpu_context.and_then(|c| c.limit.as_ref()) else {
+        return;
+    };
+    if limit.sampled_throttled == 0 {
+        return;
+    }
+    let total_percent = limit.total_throttled as f64 / limit.total_periods.max(1) as f64 * 100.0;
+    findings.push(Finding {
+        category: "CPU THROTTLED",
+        severity: Severity::Warning,
+        confidence: Confidence::Confirmed,
+        observation: format!(
+            "The cgroup's limit of {:.2} CPU cores was hit in {} of {} scheduling period(s) during sampling.",
+            limit.cores, limit.sampled_throttled, limit.sampled_periods.max(limit.sampled_throttled)
+        ),
+        evidence: vec![
+            format!("CPU limit: {:.2} cores (set on {})", limit.cores, limit.path),
+            format!(
+                "Since the cgroup was created: throttled in {:.1}% of periods ({} of {})",
+                total_percent, limit.total_throttled, limit.total_periods
+            ),
+            format!("This process: {:.1}% CPU", snapshot.cpu_usage),
+        ],
+        interpretation: "When the cgroup uses up its CPU allowance, the kernel pauses it until the next period, even if the host has idle CPUs. This adds latency while CPU usage looks moderate. The limit is shared by every process in the cgroup.".to_string(),
+        recommendation: "Raise the CPU limit, or reduce the number of threads and the CPU work competing for it.".to_string(),
+    });
+}
+
+/// Share of the last 10 seconds spent stalled that is worth a warning.
+const PRESSURE_WARN_PERCENT: f64 = 20.0;
+
+fn check_pressure(snapshot: &ProcessSnapshot, findings: &mut Vec<Finding>) {
+    let Some(pressure) = snapshot.cpu_context.and_then(|c| c.pressure) else {
+        return;
+    };
+    // Throttled tasks count as waiting for CPU: don't report the same cause twice
+    let throttled = findings.iter().any(|f| f.category == "CPU THROTTLED");
+    let stalls = [
+        (
+            "CPU STALLS",
+            "CPU time",
+            if throttled { 0.0 } else { pressure.cpu },
+            "Look for other busy processes on the host or in the cgroup, or add CPU capacity.",
+        ),
+        (
+            "MEMORY STALLS",
+            "memory",
+            pressure.memory,
+            "Check for a tight memory limit, swapping, or a host that is low on RAM.",
+        ),
+        (
+            "DISK STALLS",
+            "disk I/O",
+            pressure.io,
+            "Check disk latency and which processes are using the disk (e.g. `iostat -x 1`).",
+        ),
+    ];
+    for (category, resource, percent, recommendation) in stalls {
+        if percent < PRESSURE_WARN_PERCENT {
+            continue;
+        }
+        findings.push(Finding {
+            category,
+            severity: Severity::Warning,
+            confidence: Confidence::Likely,
+            observation: format!(
+                "Tasks in this process's cgroup were stalled waiting for {} for {:.0}% of the last 10 seconds.",
+                resource, percent
+            ),
+            evidence: vec![format!(
+                "Pressure (some, avg10): CPU {:.1}%, memory {:.1}%, disk I/O {:.1}%",
+                pressure.cpu, pressure.memory, pressure.io
+            )],
+            interpretation: "At least one task could not run because it was waiting for this resource. The figure covers the whole cgroup, so the stalled task may belong to another process in it.".to_string(),
+            recommendation: recommendation.to_string(),
         });
     }
 }
@@ -916,6 +1004,7 @@ mod tests {
             wchan: None,
             memory_context: None,
             origin: None,
+            cpu_context: None,
         }
     }
 
@@ -2270,6 +2359,44 @@ mod tests {
                 .first()
                 .map(|f| f.observation.contains("queue is full"));
             assert_eq!(full, expected, "{waiting}/{capacity:?}");
+        }
+    }
+
+    fn cpu_context(throttled: u64, cpu: f64, io: f64) -> CpuContext {
+        CpuContext {
+            limit: Some(crate::cpu::CpuLimit {
+                path: "/app".to_string(),
+                cores: 0.5,
+                sampled_periods: 2,
+                sampled_throttled: throttled,
+                total_periods: 100,
+                total_throttled: 40,
+            }),
+            pressure: Some(crate::cpu::Pressure {
+                cpu,
+                memory: 0.0,
+                io,
+            }),
+        }
+    }
+
+    #[test]
+    fn test_cpu_throttling_and_pressure() {
+        let io = ProcessIo::default();
+        for (throttled, cpu, disk, expected) in [
+            (0, 19.9, 0.0, vec![]),
+            (0, 20.0, 0.0, vec!["CPU STALLS"]),
+            (0, 0.0, 60.0, vec!["DISK STALLS"]),
+            // Throttling explains the CPU stall
+            (1, 90.0, 0.0, vec!["CPU THROTTLED"]),
+            (1, 90.0, 30.0, vec!["CPU THROTTLED", "DISK STALLS"]),
+        ] {
+            let ctx = cpu_context(throttled, cpu, disk);
+            let mut snapshot = dummy_snapshot(&io);
+            snapshot.cpu_context = Some(&ctx);
+            let findings = analyze_snapshot(&snapshot);
+            let categories: Vec<_> = findings.iter().map(|f| f.category).collect();
+            assert_eq!(categories, expected);
         }
     }
 }
