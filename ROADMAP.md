@@ -37,7 +37,7 @@ This milestone introduced the killer feature: the heuristics engine.
 
 * Detects processes close to their cgroup memory limit, and cgroups with recorded OOM kills (Linux).
 
-## Unreleased
+## v1.1.1
 
 * Shows and searches command lines, and includes environment variables in `--json`, with secrets masked.
 * Reports limited visibility instead of a healthy status when permissions block inspection (Linux).
