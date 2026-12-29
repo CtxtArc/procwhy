@@ -383,7 +383,36 @@ Use `--json` to integrate `procwhy` into monitoring agents, alerting pipelines, 
 
 ## Installation
 
+### Download a Binary
+
+Pick the file for your system:
+
+| System | File |
+|---|---|
+| Linux, Intel/AMD | `procwhy-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, ARM | `procwhy-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS, Apple silicon | `procwhy-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `procwhy-x86_64-apple-darwin.tar.gz` |
+
+Then download the latest release and install it:
+
+```bash
+FILE=procwhy-x86_64-unknown-linux-gnu.tar.gz
+curl -fsSL "https://github.com/CtxtArc/procwhy/releases/latest/download/$FILE" | tar -xz
+sudo mkdir -p /usr/local/bin
+sudo install -m 755 procwhy /usr/local/bin/procwhy
+```
+
+On Linux, the binaries need a recent enough glibc:
+
+- **Intel/AMD:** glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9). Below 2.39 it prints a harmless `GLIBC_2.39 not found` warning.
+- **ARM:** glibc 2.39 or newer (Ubuntu 24.04, Debian 13).
+
+On older systems, build from source.
+
 ### Build from Source
+
+Needs Rust 1.88 or newer.
 
 ```bash
 # Clone the repository
